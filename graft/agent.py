@@ -69,6 +69,8 @@ class GraftConfig:
     min_branch_skills_to_fork: int | None = MIN_BRANCH_SKILLS_TO_FORK  # min child skills for a branch to gain `fork` (None: auto-link all)
     ids: Callable[[], str] | None = None  # the source of context and task ids (default: uuid4)
     context_id: str | None = None
+    session_id: str = "default"  # session namespace inside a (possibly shared) project SQLite store
+    cwd: str | None = None  # optional workspace directory recorded on the session row
     name: str = "graft"
     description: str = "One assistant that works on several parts of a request at once."
     version: str = "0.1.0"
@@ -125,11 +127,15 @@ class GraftAgent:
                  config: GraftConfig | None = None):
         self.config = config or GraftConfig()
         self.store = store
+        self.session_id = self.config.session_id or "default"
         self._ids = self.config.ids or (lambda: str(uuid.uuid4()))
-        known = store.context_id()  # one store is one conversation: a reopened store keeps its context
+        existing = store.session(self.session_id)
+        known = (existing["context_id"] if existing else None) or store.context_id(session_id=self.session_id)
         if known is not None and self.config.context_id not in (None, known):
-            raise ValueError(f"the store holds context {known!r}, not {self.config.context_id!r}")
+            raise ValueError(f"session {self.session_id!r} holds context {known!r}, not {self.config.context_id!r}")
         self.context_id = known or self.config.context_id or self._ids()
+        self.root_timeline = (existing["root_timeline"] if existing
+                              else ("o" if self.session_id == "default" else f"{self.session_id}:o"))
         tools = list(tools)
         given = by_name(tools)  # checked before anything is written (a refused set writes nothing)
         if not store.skill_names():
@@ -144,12 +150,17 @@ class GraftAgent:
                           seeder=self.config.seeder, window_tokens=self.config.window_tokens,
                           call_timeout=self.config.call_timeout, names=self.config.names,
                           before_fork=self.config.before_fork,
-                          min_branch_skills_to_fork=self.config.min_branch_skills_to_fork)
+                          min_branch_skills_to_fork=self.config.min_branch_skills_to_fork,
+                          session_id=self.session_id, cwd=self.config.cwd)
 
     # ------------------------------------------------------------ lifetime
     async def start(self) -> None:
         """Start the machines (once, before the first operation)."""
-        await self._host.start(context_id=self.context_id, position=self.store.event_position())
+        await self._host.start(
+            root=self.root_timeline,
+            context_id=self.context_id,
+            position=self.store.event_position(session_id=self.session_id),
+        )
 
     async def close(self) -> None:
         """Shut down: running branches stop, every task still open fails, the machines stop."""
@@ -173,7 +184,7 @@ class GraftAgent:
 
     # ------------------------------------------------------------ reading the log
     def _task_events(self, *, task_id: str, upto: int | None = None) -> list[dict]:
-        return [e for _, e in self.store.task_events(task_id, upto=upto)]
+        return [e for _, e in self.store.task_events(task_id, upto=upto, session_id=self.session_id)]
 
     def get_task(self, request: GetTaskRequest | dict) -> Task:
         """GetTask: the task as its events say."""
@@ -188,7 +199,8 @@ class GraftAgent:
         page's tasks are folded). Raises InvalidParams for a pageToken this agent did not give."""
         req = _parse(ListTasksRequest, request if request is not None else {})
         rows = [] if req.context_id not in (None, self.context_id) else [
-            (tid, last) for tid, last, state in self.store.task_index() if req.status in (None, state)]
+            (tid, last) for tid, last, state in self.store.task_index(session_id=self.session_id)
+            if req.status in (None, state)]
         size = req.page_size or DEFAULT_PAGE_SIZE
         token = req.page_token or "0"
         if not token.isascii() or not token.isdigit() or len(token) > 12 or int(token) > len(rows):
@@ -209,7 +221,7 @@ class GraftAgent:
         except (A2AError, asyncio.CancelledError):
             raise
         except TransitionRefused:
-            return self.store.event_position(), True
+            return self.store.event_position(session_id=self.session_id), True
         except Exception as error:
             raise HarnessError(f"(harness error: the event log could not be written: {described(error)})") from error
 
@@ -217,7 +229,7 @@ class GraftAgent:
         """The task's events after `cursor`, as they are written. Raises UnsupportedOperation if the
         agent closes with the task not terminal (the log is final and has nothing more for it)."""
         while True:
-            rows = self.store.events_after(cursor)
+            rows = self.store.events_after(cursor, session_id=self.session_id)
             for seq, event in rows:
                 cursor = seq
                 body = event.get("task") or event.get("statusUpdate")
@@ -225,7 +237,7 @@ class GraftAgent:
                     yield seq, event
             if not rows:
                 _position, final = await self._wait(cursor)
-                if final and not self.store.events_after(cursor, limit=1):
+                if final and not self.store.events_after(cursor, limit=1, session_id=self.session_id):
                     raise UnsupportedOperation("the agent closed before the task ended")
 
     # ------------------------------------------------------------ messages
@@ -240,7 +252,8 @@ class GraftAgent:
         sent = a2a.Message(message_id=message.message_id, role=message.role, parts=message.parts,
                            context_id=self.context_id, task_id=task_id, metadata=message.metadata,
                            extensions=message.extensions, reference_task_ids=message.reference_task_ids)
-        cursor = self.store.event_position()
+        self.store.set_session_title(self.session_id, message.text)
+        cursor = self.store.event_position(session_id=self.session_id)
         request = self._host.machines.request(text=message.text, task=task_id, metadata=message.metadata)
         answer = await self._host.machines.ask(tl="session", name="submit", build=lambda reply: (
             Submission(task=task_id, follow_up=follow_up, message=sent.to_dict(), request=request), reply))
@@ -312,7 +325,7 @@ class GraftAgent:
         Raises TaskNotFound, UnsupportedOperation (a terminal task, or the agent closed before it
         ended), and HarnessError after yielding a harness error."""
         req = _parse(SubscribeToTaskRequest, request)
-        events = self.store.task_events(req.id)
+        events = self.store.task_events(req.id, session_id=self.session_id)
         if not events:
             raise TaskNotFound(f"task {req.id[:64]!r} not found")
         task = fold(events=[e for _, e in events])
@@ -334,7 +347,7 @@ class GraftAgent:
         too. Returns the task once CANCELED is in the log. Raises TaskNotFound, TaskNotCancelable
         (a terminal task) or UnsupportedOperation (a closed agent)."""
         req = _parse(CancelTaskRequest, request)
-        cursor = self.store.event_position()  # CANCELED is written after this
+        cursor = self.store.event_position(session_id=self.session_id)  # CANCELED is written after this
         answer = await self._host.machines.ask(tl="session", name="cancel_task", build=lambda reply: (req.id, reply))
         if answer == "not_found":
             raise TaskNotFound(f"task {req.id[:64]!r} not found")

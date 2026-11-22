@@ -7,13 +7,14 @@ import asyncio
 import os
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 from . import a2a
 from .acp import ACPServer
 from .agent import ForkContext, GraftAgent, GraftConfig, HarnessError
 from .coding import (CODING_SKILLS, CodingWorkspace, coding_persona, format_branches,
-                     format_search, format_usage, load_env)
+                     format_search, format_sessions, format_usage, load_env, project_db_path)
 from .db import Store
 from .fake import FakeTools
 from .harness import in_daemon_thread
@@ -125,20 +126,28 @@ def _parse_min_branch_skills(raw: str | None) -> int | None:
 
 
 async def code_repl(cwd: str, *, db_path: str | None, provider_name: str | None, model: str | None,
-                    skills_dir: str | None, min_branch_skills: int | None, trace: bool) -> None:
+                    skills_dir: str | None, min_branch_skills: int | None, trace: bool,
+                    resume: str | None = None) -> None:
     root = Path(cwd).resolve()
     load_env(root)
     if model:
         os.environ["GRAFT_MODEL"] = model
-    if db_path is None:
-        graft_dir = root / ".graft"
-        try:
-            graft_dir.mkdir(parents=True, exist_ok=True)
-            db_path = str(graft_dir / "code.db")
-        except OSError:
-            db_path = os.path.join(tempfile.mkdtemp(prefix="graft-code-"), "code.db")
-
+    db_path = project_db_path(root, db_path)
     store = Store(db_path)
+
+    if resume:
+        if resume == "latest":
+            recent = store.sessions(limit=1)
+            if not recent:
+                raise SystemExit(f"No sessions found in {db_path}")
+            session_id = recent[0]["session_id"]
+        else:
+            if store.session(resume) is None:
+                raise SystemExit(f"Unknown session {resume!r} in {db_path}")
+            session_id = resume
+    else:
+        session_id = f"sess-{uuid.uuid4().hex[:12]}"
+
     provider = make_provider(provider_name)
 
     def on_tool_event(ev: dict) -> None:
@@ -166,12 +175,15 @@ async def code_repl(cwd: str, *, db_path: str | None, provider_name: str | None,
             seeder=None,
             before_fork=observe_fork,
             min_branch_skills_to_fork=min_branch_skills,
+            session_id=session_id,
+            cwd=str(root),
             trace=(lambda s: print(f"  [trace] {s}", file=sys.stderr, flush=True)) if trace else None,
         ),
     )
     await agent.start()
-    print(f"graft code ({provider.name}:{provider.model}) cwd={root} db={db_path}")
-    print("Commands: /branches, /usage, /search <query>, /dump, /quit")
+    mode = "resumed" if resume else "new"
+    print(f"graft code ({provider.name}:{provider.model}) session={session_id} ({mode}) cwd={root} db={db_path}")
+    print("Commands: /branches, /sessions, /usage, /search <query>, /dump, /quit")
     seen: set[str] = set()
     followers: list[asyncio.Task] = []
     try:
@@ -186,16 +198,19 @@ async def code_repl(cwd: str, *, db_path: str | None, provider_name: str | None,
             if text == "/quit":
                 break
             if text == "/branches":
-                print(format_branches(store))
+                print(format_branches(store, session_id=session_id))
+                continue
+            if text == "/sessions":
+                print(format_sessions(store, current_session_id=session_id))
                 continue
             if text == "/usage":
                 print(format_usage(provider))
                 continue
             if text.startswith("/search"):
-                print(format_search(store, text[7:]))
+                print(format_search(store, text[7:], session_id=session_id))
                 continue
             if text == "/dump":
-                print(store.dump())
+                print(store.dump(session_id=session_id))
                 continue
             stream = agent.stream(user_message(text))
             turn_over = False
@@ -239,7 +254,9 @@ def main() -> None:
     co.add_argument("dir", nargs="?", default=".", help="workspace directory (default: .)")
     co.add_argument("--provider", default=None, help="openai or anthropic")
     co.add_argument("--model", default=None, help="model name (overrides GRAFT_MODEL)")
-    co.add_argument("--db", default=None, help="explicit SQLite DB path")
+    co.add_argument("--db", default=None, help="explicit SQLite DB path (default: <dir>/.graft/project.db)")
+    co.add_argument("--resume", default=None, help="resume a session id (or 'latest') from the project DB")
+    co.add_argument("--sessions", action="store_true", help="list sessions in the project DB and exit")
     co.add_argument("--skills-dir", default=None, help="optional directory of extra SKILL.md files")
     co.add_argument("--min-branch-skills", default=None, help="min child skills to gain fork (default 2, or 'none')")
     co.add_argument("--trace", action="store_true", help="show branch/join internals on stderr")
@@ -265,6 +282,10 @@ def main() -> None:
         except KeyboardInterrupt:
             raise SystemExit(130) from None
     elif a.cmd == "code":
+        if a.sessions:
+            db = project_db_path(Path(a.dir).resolve(), a.db)
+            print(format_sessions(Store(db)))
+            return
         min_bs = _parse_min_branch_skills(a.min_branch_skills)
         try:
             asyncio.run(code_repl(
@@ -275,6 +296,7 @@ def main() -> None:
                 skills_dir=a.skills_dir,
                 min_branch_skills=min_bs,
                 trace=a.trace,
+                resume=a.resume,
             ))
         except KeyboardInterrupt:
             print()

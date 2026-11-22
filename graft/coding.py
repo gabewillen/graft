@@ -32,6 +32,8 @@ import re
 import shlex
 import shutil
 import signal
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -608,11 +610,30 @@ class CodingWorkspace:
 
 
 # ------------------------------------------------------------------ inspection helpers
-def format_branches(store: Store) -> str:
-    """Markdown table summarizing main and all forked branches."""
-    rows = store.con.execute(
-        "SELECT timeline_id, source_id, name, status, join_reason FROM timelines ORDER BY created_at"
-    ).fetchall()
+def project_db_path(root: Path, explicit: str | None = None) -> str:
+    """Shared per-project SQLite store (`<root>/.graft/project.db`), or `explicit` if given."""
+    if explicit:
+        return explicit
+    graft_dir = root / ".graft"
+    try:
+        graft_dir.mkdir(parents=True, exist_ok=True)
+        return str(graft_dir / "project.db")
+    except OSError:
+        return os.path.join(tempfile.mkdtemp(prefix="graft-project-"), "project.db")
+
+
+def format_branches(store: Store, session_id: str | None = None) -> str:
+    """Markdown table summarizing main and all forked branches (for one session, or all)."""
+    if session_id is None:
+        rows = store.con.execute(
+            "SELECT timeline_id, source_id, name, status, join_reason FROM timelines ORDER BY created_at"
+        ).fetchall()
+    else:
+        rows = store.con.execute(
+            "SELECT timeline_id, source_id, name, status, join_reason FROM timelines "
+            "WHERE session_id=? ORDER BY created_at",
+            (session_id,),
+        ).fetchall()
     if not rows:
         return "No branches yet."
     lines = ["| ID | Name | Parent | Status | Skills | Turns |", "|---|---|---|---|---|---:|"]
@@ -624,6 +645,21 @@ def format_branches(store: Store) -> str:
         skills = ", ".join(s["name"] for s in store.skills_for(tid) if s["name"] not in BUILTIN) or "-"
         turns = store.con.execute("SELECT COUNT(*) FROM context WHERE timeline_id=?", (tid,)).fetchone()[0]
         lines.append(f"| `{tid}` | `{name}` | `{parent}` | {status} | {skills} | {turns} |")
+    return "\n".join(lines)
+
+
+def format_sessions(store: Store, current_session_id: str | None = None, limit: int = 20) -> str:
+    """Markdown table summarizing sessions stored in the shared project DB."""
+    rows = store.sessions(limit=limit)
+    if not rows:
+        return "No sessions recorded yet."
+    lines = ["| Session | Updated | Branches | Turns | Title |", "|---|---|---:|---:|---|"]
+    for r in rows:
+        sid = r["session_id"]
+        mark = " *(current)*" if sid == current_session_id else ""
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_ts"]))
+        title = (r["title"] or "(untitled)").replace("|", "\\|")
+        lines.append(f"| `{sid}`{mark} | {when} | {r['branches']} | {r['turns']} | {title} |")
     return "\n".join(lines)
 
 
@@ -659,17 +695,24 @@ def format_usage(provider: Any) -> str:
     return "\n".join(lines)
 
 
-def format_search(store: Store, query: str, limit: int = 8) -> str:
-    """Run FTS5 search over committed history and format matching snippets."""
+def format_search(store: Store, query: str, limit: int = 8, *,
+                  session_id: str | None = None, scope: str = "project") -> str:
+    """Run FTS5 search over committed history (project-wide by default) and format matching snippets."""
     query = query.strip()
     if not query:
         return "Usage: `/search <query>`"
-    hits = store.search(query, limit=limit)
+    hits = store.search(query, limit=limit, session_id=session_id, scope=scope)
     if not hits:
         return f"No committed history matched `{query}`."
     lines = [f"Found {len(hits)} match(es) for `{query}`:"]
     for h in hits:
-        where = "main" if h["source_id"] is None else (h["branch_name"] or h["owner_timeline"])
+        branch = "main" if h["source_id"] is None else (h["branch_name"] or h["owner_timeline"])
+        hit_sid = h.get("session_id") or "default"
+        if session_id is not None and hit_sid != session_id:
+            date = time.strftime("%Y-%m-%d", time.localtime(h["ts"])) if h.get("ts") else "?"
+            where = f"session:{hit_sid} {date} {branch}"
+        else:
+            where = branch
         what = f"tool:{h['tool_name']}" if h["kind"] == "tool_result" and h["tool_name"] else h["role"]
         snip = " ".join(str(h["snippet"]).split())
         lines.append(f"- `[#{h['row_id']}]` (`{where}`, {what}): {snip}")

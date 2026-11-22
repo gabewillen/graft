@@ -31,7 +31,7 @@ from typing import Any, Callable, TextIO
 from . import a2a
 from .agent import ForkContext, GraftAgent, GraftConfig, HarnessError
 from .coding import (CODING_SKILLS, CodingWorkspace, coding_persona, format_branches,
-                     format_search, format_usage, load_env)
+                     format_search, format_sessions, format_usage, load_env, project_db_path)
 from .db import Store
 from .providers import Provider, make_provider
 from .sim import user_message
@@ -41,10 +41,11 @@ ACP_PROTOCOL_VERSION = 1
 
 AVAILABLE_COMMANDS = [
     {"name": "branches", "description": "Show main and all forked branches in this session"},
+    {"name": "sessions", "description": "List all sessions stored in this project's SQLite DB"},
     {"name": "usage", "description": "Show token, prompt cache, and per-role usage stats"},
-    {"name": "search", "description": "Search committed FTS5 history across merged branches",
+    {"name": "search", "description": "Search committed FTS5 history across all sessions in this project",
      "input": {"hint": "search query"}},
-    {"name": "dump", "description": "Dump the raw SQLite timelines and turns"},
+    {"name": "dump", "description": "Dump the raw SQLite timelines and turns for this session"},
 ]
 
 
@@ -163,15 +164,8 @@ class ACPServer:
             os.environ["GRAFT_MODEL"] = self._model
         return make_provider(self._provider_name)
 
-    def _session_db(self, cwd: Path, session_id: str) -> str:
-        if self._db_path:
-            return self._db_path
-        graft_dir = cwd / ".graft"
-        try:
-            graft_dir.mkdir(parents=True, exist_ok=True)
-            return str(graft_dir / f"{session_id}.db")
-        except OSError:
-            return os.path.join(tempfile.mkdtemp(prefix="graft-acp-"), f"{session_id}.db")
+    def _session_db(self, cwd: Path) -> str:
+        return project_db_path(cwd, self._db_path)
 
     async def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_ver = params.get("protocolVersion", ACP_PROTOCOL_VERSION)
@@ -180,7 +174,7 @@ class ACPServer:
             "protocolVersion": ver,
             "agentInfo": {"name": "graft", "version": "0.1.0"},
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
                 "promptCapabilities": {
                     "image": False,
                     "audio": False,
@@ -190,14 +184,9 @@ class ACPServer:
             "authMethods": [],
         }
 
-    async def _handle_session_new(self, params: dict[str, Any]) -> dict[str, Any]:
-        raw_cwd = params.get("cwd") or os.getcwd()
-        cwd = Path(str(raw_cwd)).resolve()
-        if not cwd.exists() or not cwd.is_dir():
-            raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
-        session_id = f"sess-{uuid.uuid4().hex[:12]}"
-        db_path = self._session_db(cwd, session_id)
-        store = Store(db_path)
+    async def _open_session(self, cwd: Path, session_id: str, store: Store | None = None) -> ACPSession:
+        if store is None:
+            store = Store(self._session_db(cwd))
         provider = self._make_provider(cwd)
 
         async def on_tool_event(ev: dict[str, Any]) -> None:
@@ -290,6 +279,8 @@ class ACPServer:
                 seeder=None,
                 before_fork=observe_fork,
                 min_branch_skills_to_fork=self._min_branch_skills_to_fork,
+                session_id=session_id,
+                cwd=str(cwd),
             ),
         )
         await agent.start()
@@ -303,12 +294,51 @@ class ACPServer:
         )
         session_holder.append(sess)
         self._sessions[session_id] = sess
+        return sess
 
+    async def _handle_session_new(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_cwd = params.get("cwd") or os.getcwd()
+        cwd = Path(str(raw_cwd)).resolve()
+        if not cwd.exists() or not cwd.is_dir():
+            raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
+        session_id = f"sess-{uuid.uuid4().hex[:12]}"
+        await self._open_session(cwd, session_id)
         await self._update(session_id, {
             "sessionUpdate": "available_commands_update",
             "availableCommands": AVAILABLE_COMMANDS,
         })
         return {"sessionId": session_id}
+
+    async def _handle_session_load(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise ValueError("sessionId is required")
+        raw_cwd = params.get("cwd") or os.getcwd()
+        cwd = Path(str(raw_cwd)).resolve()
+        if not cwd.exists() or not cwd.is_dir():
+            raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            store = Store(self._session_db(cwd))
+            if store.session(session_id) is None:
+                raise ValueError(f"unknown sessionId: {session_id!r}")
+            sess = await self._open_session(cwd, session_id, store=store)
+        for row in sess.store.working_view(sess.agent.root_timeline):
+            if row.get("harness") or row.get("withdrawn") or row.get("kind") != "text":
+                continue
+            text = str(row.get("content") or "")
+            if not text:
+                continue
+            upd_type = "user_message_chunk" if row["role"] == "user" else "agent_message_chunk"
+            await self._update(session_id, {
+                "sessionUpdate": upd_type,
+                "content": {"type": "text", "text": text},
+            })
+        await self._update(session_id, {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": AVAILABLE_COMMANDS,
+        })
+        return {}
 
     # ------------------------------------------------------------ slash commands & prompt
     async def _handle_slash(self, sess: ACPSession, text: str) -> bool:
@@ -318,16 +348,19 @@ class ACPServer:
         cmd, _, rest = stripped[1:].partition(" ")
         cmd = cmd.strip().lower()
         if cmd == "branches":
-            await self._send_text(sess.session_id, format_branches(sess.store))
+            await self._send_text(sess.session_id, format_branches(sess.store, session_id=sess.session_id))
+            return True
+        if cmd == "sessions":
+            await self._send_text(sess.session_id, format_sessions(sess.store, current_session_id=sess.session_id))
             return True
         if cmd == "usage":
             await self._send_text(sess.session_id, format_usage(sess.provider))
             return True
         if cmd == "search":
-            await self._send_text(sess.session_id, format_search(sess.store, rest))
+            await self._send_text(sess.session_id, format_search(sess.store, rest, session_id=sess.session_id))
             return True
         if cmd == "dump":
-            await self._send_text(sess.session_id, f"```text\n{sess.store.dump()}\n```")
+            await self._send_text(sess.session_id, f"```text\n{sess.store.dump(session_id=sess.session_id)}\n```")
             return True
         return False
 
@@ -398,6 +431,8 @@ class ACPServer:
                 res = {}
             elif method == "session/new":
                 res = await self._handle_session_new(params)
+            elif method == "session/load":
+                res = await self._handle_session_load(params)
             elif method == "session/prompt":
                 res = await self._handle_session_prompt(params)
             else:

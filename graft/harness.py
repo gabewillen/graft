@@ -65,6 +65,7 @@ import json
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, NamedTuple, Sequence
 
@@ -527,8 +528,12 @@ class Host:
                  call_timeout: float | None = MODEL_CALL_TIMEOUT,
                  names: Callable[[], str] | None = None,
                  before_fork: Callable[[ForkContext], Any] | None = None,
-                 min_branch_skills_to_fork: int | None = MIN_BRANCH_SKILLS_TO_FORK):
+                 min_branch_skills_to_fork: int | None = MIN_BRANCH_SKILLS_TO_FORK,
+                 session_id: str = "default",
+                 cwd: str | None = None):
         self.store = store
+        self.session_id = session_id or "default"
+        self.cwd = cwd
         # The source of the ids a fork call leaves out (seeded in tests).
         self.names = names or new_names()
         # Optional host policy hook called before a fork commits (returns None to allow, or refusal string(s)).
@@ -605,11 +610,15 @@ class Host:
 
 
     # ------------------------------------------------------------ setup
-    async def start(self, root: str = "o", context_id: str = "context", position: int = 0) -> None:
-        """Make the original's timeline and start the machines (`context_id`: the host's context;
-        `position`: the event log's last position)."""
-        skills = ["fork", "search"] if "search" in self.store.skill_names() else ["fork"]
-        self.store.create_timeline(tl=root, source=None, skills=skills)
+    async def start(self, root: str | None = None, context_id: str = "context", position: int = 0) -> None:
+        """Make (or resume) the session's root timeline and start the machines (`context_id`: the
+        host's context; `position`: the event log's last position)."""
+        if root is None:
+            root = "o" if self.session_id == "default" else f"{self.session_id}:o"
+        if self.store.timeline(root) is None:
+            skills = ["fork", "search"] if "search" in self.store.skill_names() else ["fork"]
+            self.store.create_timeline(tl=root, source=None, skills=skills, session_id=self.session_id)
+        self.store.register_session(self.session_id, root, context_id, cwd=self.cwd)
         await self.machines.start_root(root, context_id=context_id, position=position)
 
     def report(self, kind: str, src: str | None, branches: list[str], error: BaseException, quiet: bool,
@@ -657,7 +666,9 @@ class Host:
     def append_events(self, events: list[tuple[int, dict]]) -> int:
         """The session's decided events, appended at their positions (the activity of its `writing`
         state). Returns the last position written."""
-        return self.store.append_events(events)
+        if self.session_id == "default":
+            return self.store.append_events(events)
+        return self.store.append_events(events, session_id=self.session_id)
 
     async def close(self) -> None:
         """Shut down (the session's `shutdown`): every running background graft is shut down (it
@@ -934,7 +945,7 @@ class Host:
         return "\n\n".join(p for p in parts if p)
 
     def search(self, tl: str, raw_input: Any) -> tuple[str, bool]:
-        """Run the built-in `search(query, limit?)` tool over out-of-view committed FTS5 history."""
+        """Run the built-in `search(query, limit?, scope?)` tool over out-of-view committed FTS5 history."""
         if not isinstance(raw_input, dict):
             return "search input must be an object with a non-empty string 'query'", True
         query = raw_input.get("query")
@@ -943,13 +954,23 @@ class Host:
         limit = raw_input.get("limit", 5)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             return "search 'limit' must be a positive integer", True
+        scope = raw_input.get("scope", "project")
+        if scope not in ("project", "session"):
+            return "search 'scope' must be 'project' or 'session'", True
         visible = {r["row_id"] for r in self.store.working_view(tl)}
-        hits = self.store.search(query, limit=min(limit, 10), exclude_rows=visible)
+        hits = self.store.search(query, limit=min(limit, 10), exclude_rows=visible,
+                                 session_id=self.session_id, scope=scope)
         if not hits:
             return "No matching history found.", False
         lines = []
         for h in hits:
-            where = "main" if h["source_id"] is None else (h["branch_name"] or self.shown(h["owner_timeline"]))
+            branch = "main" if h["source_id"] is None else (h["branch_name"] or self.shown(h["owner_timeline"]))
+            hit_sid = h.get("session_id") or "default"
+            if hit_sid != self.session_id:
+                date = time.strftime("%Y-%m-%d", time.localtime(h["ts"])) if h.get("ts") else "?"
+                where = f"session:{hit_sid} {date} {branch}"
+            else:
+                where = branch
             what = f"tool:{h['tool_name']}" if h["kind"] == "tool_result" and h["tool_name"] else h["role"]
             snip = " ".join(str(h["snippet"]).split())
             lines.append(f"[#{h['row_id']}] ({where}, {what}): {snip}")
@@ -1283,7 +1304,7 @@ class Host:
         names, problems = cancel_ids(use.get("input"))
         ids = []
         for name in names:
-            tl = self.store.timeline_named(name)
+            tl = self.store.timeline_named(name, session_id=self.session_id)
             if tl is None:
                 problems.append(f"{name}: not stopped: no such branch")
             else:
@@ -1639,7 +1660,7 @@ class Host:
         redrawn while it collides with a stored name or an id given or drawn earlier in this call.
         A candidate that is not a branch id, or a source that keeps colliding past MAX_NAME_DRAWS,
         raises: an error of the call's preparation, which refuses the call."""
-        taken = self.store.names() | {e.name for e in entries if e.name is not None}
+        taken = self.store.names(session_id=self.session_id) | {e.name for e in entries if e.name is not None}
         out = []
         for e in entries:
             if e.name is not None:
@@ -1757,11 +1778,11 @@ class Host:
                              ) -> str | tuple[BranchBatch, list[tuple[str, bool]], dict[str, str], dict[str, bool], dict[str, bool]]:
         args = use["input"]
         entries, shape = branch_entries(args)
-        ids = self.store.next_branch_ids(len(entries))  # distinct before anything commits
+        ids = self.store.next_branch_ids(len(entries), session_id=self.session_id)  # distinct before anything commits
         txs += [self.store.begin_tx(src, "branch", target=c) for c in ids]
         pairs = [(child, e.focus) for child, e in zip(ids, entries)]
         # depth and the focus rule are the machine's guards
-        used = self.store.names()
+        used = self.store.names(session_id=self.session_id)
         given = [f"{e.label}: id {_echo(e.name)} is already used in this conversation; ids are never reused"
                  for e in entries if e.name is not None and e.name in used]
         turn = self.branch_turn(src=src, use=use)
@@ -1812,7 +1833,9 @@ class Host:
                 forks_this_message=self._forks_this_message(src),
                 live_branches=sum(len(m.grafts.live) for m in self.machines.timelines.values()),
                 total_branches=self.store.con.execute(
-                    "SELECT COUNT(*) FROM timelines WHERE source_id IS NOT NULL").fetchone()[0],
+                    "SELECT COUNT(*) FROM timelines WHERE source_id IS NOT NULL AND session_id=?",
+                    (self.session_id,),
+                ).fetchone()[0],
                 store=self.store,
                 metadata=self._active_metadata(src),
             )

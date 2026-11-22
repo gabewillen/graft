@@ -229,25 +229,33 @@ with no line to the user, you can only fork `detached` child branches (never `cu
 SEARCH_TOOL = {
     "name": "search",
     "description": "Full-text search over out-of-view committed messages and merged branches' tool "
-                   "outputs (never rows already visible in your current view, never still-running "
-                   "branches or withdrawn messages). Only call when you need a detail not visible above.",
-    "inputSchema": obj({"query": S, "limit": {"type": "integer"}}, ["query"]),
+                   "outputs across sessions in this project store (pass scope='session' to limit "
+                   "to the current session; never returns rows already visible above, still-running "
+                   "branches, or withdrawn messages). Only call when you need a detail not visible above.",
+    "inputSchema": obj({
+        "query": S,
+        "limit": {"type": "integer"},
+        "scope": {"type": "string", "enum": ["project", "session"]},
+    }, ["query"]),
 }
 
 SEARCH_INSTRUCTIONS = """\
-You hold `search(query, limit?)`, which runs full-text search over out-of-view committed messages
-and merged branches' raw tool outputs (rows already in your current view, still-running branches,
-and withdrawn messages are excluded).
+You hold `search(query, limit?, scope?)`, which runs full-text search over out-of-view committed
+messages and merged branches' raw tool outputs across sessions in this project store (pass
+`scope="session"` to restrict to the current session; rows already in your current view,
+still-running branches, and withdrawn messages are excluded).
 - ONLY call `search` when you are missing a specific fact, identifier, quote, or tool output that
   is NOT already visible in your messages above. Never call `search` to double-check things you can
   already see.
+- Hits from prior sessions are labeled with their session id and date — treat older sessions as
+  historical context and verify against current files before assuming code hasn't changed.
 - Make one short query per fact (2-3 specific keywords like `ERR-8492` or `14.7 cpu_pct`), not one
   long query combining unrelated topics.
-- On main: when a request needs a detail from an earlier merged branch's tool output that is NOT
-  visible in your messages above, either call `search` directly (if no other skill is needed) or
-  include `"search"` in that branch's `skills` (for example `skills=["website", "search"]`) so
-  the branch can search merged outputs without re-running expensive tools. Do not attach `search`
-  to branches when everything they need is already visible in `messages`.
+- On main: when a request needs a detail from an earlier merged branch's tool output (or a prior
+  session) that is NOT visible in your messages above, either call `search` directly (if no other
+  skill is needed) or include `"search"` in that branch's `skills` (for example
+  `skills=["code", "search"]`) so the branch can search merged outputs without re-running expensive
+  tools. Do not attach `search` to branches when everything they need is already visible in `messages`.
 """
 
 SEARCH_SKILL = Skill(

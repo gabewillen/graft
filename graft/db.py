@@ -63,12 +63,22 @@ CREATE TABLE IF NOT EXISTS skill_tools(
   skill_id INTEGER NOT NULL REFERENCES skills, tool_id INTEGER NOT NULL REFERENCES tools,
   PRIMARY KEY(skill_id, tool_id));
 
+CREATE TABLE IF NOT EXISTS sessions(
+  session_id TEXT PRIMARY KEY,
+  root_timeline TEXT UNIQUE NOT NULL,
+  context_id TEXT NOT NULL,
+  cwd TEXT,
+  title TEXT,
+  created_at REAL NOT NULL);
+
 CREATE TABLE IF NOT EXISTS timelines(
   timeline_id TEXT PRIMARY KEY, source_id TEXT REFERENCES timelines,
   status TEXT NOT NULL, created_at REAL NOT NULL,
-  -- the id the model knows a graft by (`fork`'s `id`, or one drawn): unique, never reused
-  name TEXT UNIQUE,
-  join_reason TEXT, join_trigger INTEGER);
+  session_id TEXT NOT NULL DEFAULT 'default',
+  -- the id the model knows a graft by (`fork`'s `id`, or one drawn): unique per session, never reused
+  name TEXT,
+  join_reason TEXT, join_trigger INTEGER,
+  UNIQUE(session_id, name));
 CREATE TABLE IF NOT EXISTS timeline_skills(
   timeline_id TEXT NOT NULL REFERENCES timelines, skill_id INTEGER NOT NULL REFERENCES skills,
   PRIMARY KEY(timeline_id, skill_id));
@@ -120,7 +130,9 @@ CREATE TABLE IF NOT EXISTS withdrawals(
 -- The host's event log (spec: Host Interface, Delivery): one A2A StreamResponse per row, at the
 -- position the session gave it; append-only. `task_id` is the task it is about (NULL: context-level).
 CREATE TABLE IF NOT EXISTS a2a_events(
-  seq INTEGER PRIMARY KEY, task_id TEXT, body TEXT NOT NULL);
+  session_id TEXT NOT NULL DEFAULT 'default',
+  seq INTEGER NOT NULL, task_id TEXT, body TEXT NOT NULL,
+  PRIMARY KEY(session_id, seq));
 CREATE TRIGGER IF NOT EXISTS a2a_events_no_update BEFORE UPDATE ON a2a_events
 BEGIN SELECT RAISE(ABORT, 'a2a_events is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS a2a_events_no_delete BEFORE DELETE ON a2a_events
@@ -181,6 +193,8 @@ class Store:
         self.con = sqlite3.connect(path, isolation_level=None)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
+        self.con.execute("PRAGMA synchronous=NORMAL")
+        self.con.execute("PRAGMA busy_timeout=5000")
         self.con.execute("PRAGMA foreign_keys=ON")
         columns = [r[1] for r in self.con.execute("PRAGMA table_info(turns)")]
         if columns and "harness" not in columns:
@@ -190,6 +204,12 @@ class Store:
         skill_cols = [r[1] for r in self.con.execute("PRAGMA table_info(skills)")]
         if skill_cols and "parent" not in skill_cols:
             self.con.execute("ALTER TABLE skills ADD COLUMN parent TEXT")
+        tl_cols = [r[1] for r in self.con.execute("PRAGMA table_info(timelines)")]
+        if tl_cols and "session_id" not in tl_cols:
+            self.con.execute("ALTER TABLE timelines ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
+        a2a_cols = [r[1] for r in self.con.execute("PRAGMA table_info(a2a_events)")]
+        if a2a_cols and "session_id" not in a2a_cols:
+            self.con.execute("ALTER TABLE a2a_events ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
 
     # ---------- skills ----------
     def add_skill(self, skill: Skill) -> int:
@@ -250,12 +270,60 @@ class Store:
             out.append({"name": r["name"], "description": desc, "inputSchema": schema})
         return out
 
+    # ---------- sessions ----------
+    def register_session(self, session_id: str, root_timeline: str, context_id: str,
+                         cwd: str | None = None, title: str | None = None) -> None:
+        """Record a session in a (potentially shared) project store (idempotent)."""
+        self.con.execute(
+            "INSERT OR IGNORE INTO sessions(session_id, root_timeline, context_id, cwd, title, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (session_id, root_timeline, context_id, cwd, title, time.time()),
+        )
+
+    def set_session_title(self, session_id: str, title: str, *, overwrite: bool = False) -> None:
+        clean = " ".join(title.split())[:100]
+        if not clean:
+            return
+        if overwrite:
+            self.con.execute("UPDATE sessions SET title=? WHERE session_id=?", (clean, session_id))
+        else:
+            self.con.execute(
+                "UPDATE sessions SET title=? WHERE session_id=? AND (title IS NULL OR title = '')",
+                (clean, session_id),
+            )
+
+    def session(self, session_id: str) -> dict | None:
+        r = self.con.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        return dict(r) if r else None
+
+    def sessions(self, limit: int = 20) -> list[dict]:
+        """List sessions in this store, most recently active first."""
+        rows = self.con.execute(
+            "SELECT s.session_id, s.root_timeline, s.context_id, s.cwd, s.title, s.created_at, "
+            "  (SELECT COUNT(*) FROM timelines tl WHERE tl.session_id = s.session_id AND tl.source_id IS NOT NULL) AS branches, "
+            "  (SELECT COUNT(*) FROM turns t JOIN timelines tl ON tl.timeline_id = t.owner_timeline "
+            "   WHERE tl.session_id = s.session_id AND t.harness = 0) AS turns, "
+            "  COALESCE((SELECT MAX(t.ts) FROM turns t JOIN timelines tl ON tl.timeline_id = t.owner_timeline "
+            "            WHERE tl.session_id = s.session_id), s.created_at) AS last_ts "
+            "FROM sessions s "
+            "ORDER BY last_ts DESC, s.created_at DESC "
+            "LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def session_of(self, tl: str) -> str:
+        row = self.con.execute("SELECT session_id FROM timelines WHERE timeline_id=?", (tl,)).fetchone()
+        return row[0] if row else "default"
+
     # ---------- timelines ----------
     def create_timeline(self, tl: str, source: str | None, skills: Iterable[str],
-                        status: str = "active", name: str | None = None) -> None:
+                        status: str = "active", name: str | None = None,
+                        session_id: str | None = None) -> None:
+        sid = session_id if session_id is not None else (self.session_of(source) if source is not None else "default")
         self.con.execute(
-            "INSERT INTO timelines(timeline_id, source_id, status, created_at, name) VALUES (?,?,?,?,?)",
-            (tl, source, status, time.time(), name),
+            "INSERT INTO timelines(timeline_id, source_id, status, created_at, session_id, name) VALUES (?,?,?,?,?,?)",
+            (tl, source, status, time.time(), sid, name),
         )
         self._link(tl, skills)
 
@@ -273,13 +341,19 @@ class Store:
         row = self.con.execute("SELECT name FROM timelines WHERE timeline_id=?", (tl,)).fetchone()
         return row[0] if row else None
 
-    def timeline_named(self, name: str) -> str | None:
-        row = self.con.execute("SELECT timeline_id FROM timelines WHERE name=?", (name,)).fetchone()
+    def timeline_named(self, name: str, session_id: str = "default") -> str | None:
+        row = self.con.execute(
+            "SELECT timeline_id FROM timelines WHERE session_id=? AND name=?", (session_id, name)
+        ).fetchone()
         return row[0] if row else None
 
-    def names(self) -> set[str]:
-        """Every graft name ever given in this store: an id is never reused."""
-        return {r[0] for r in self.con.execute("SELECT name FROM timelines WHERE name IS NOT NULL")}
+    def names(self, session_id: str = "default") -> set[str]:
+        """Every graft name ever given in this session: an id is never reused within a session."""
+        return {
+            r[0] for r in self.con.execute(
+                "SELECT name FROM timelines WHERE session_id=? AND name IS NOT NULL", (session_id,)
+            )
+        }
 
     def set_status(self, tl: str, status: str) -> None:
         self.con.execute("UPDATE timelines SET status=? WHERE timeline_id=?", (status, tl))
@@ -289,14 +363,17 @@ class Store:
             "UPDATE timelines SET join_reason=?, join_trigger=? WHERE timeline_id=?",
             (reason, trigger, tl))
 
-    def next_branch_ids(self, n: int) -> list[str]:
+    def next_branch_ids(self, n: int, session_id: str = "default") -> list[str]:
         """Distinct ids for the n grafts of one branch call (none is committed yet)."""
-        first = self.con.execute("SELECT count(*) FROM timelines").fetchone()[0]
-        return [f"c{first + i}" for i in range(n)]
+        first = self.con.execute("SELECT count(*) FROM timelines WHERE session_id=?", (session_id,)).fetchone()[0]
+        if session_id == "default":
+            return [f"c{first + i}" for i in range(n)]
+        return [f"{session_id}:c{first + i}" for i in range(n)]
 
-    def root(self) -> str:
+    def root(self, session_id: str = "default") -> str:
         return self.con.execute(
-            "SELECT timeline_id FROM timelines WHERE source_id IS NULL ORDER BY created_at"
+            "SELECT timeline_id FROM timelines WHERE source_id IS NULL AND session_id=? ORDER BY created_at",
+            (session_id,),
         ).fetchone()[0]
 
     def is_descendant_or_self(self, candidate: str, ancestor: str) -> bool:
@@ -355,7 +432,7 @@ class Store:
             "JOIN turns t USING(row_id) WHERE c.timeline_id=? ORDER BY c.pos", (tl,))]
 
     # ---------- the host's event log ----------
-    def append_events(self, events: Sequence[tuple[int, dict]]) -> int:
+    def append_events(self, events: Sequence[tuple[int, dict]], session_id: str = "default") -> int:
         """Append events at their positions, in one transaction: a position already written is
         left as it is (a batch written twice is written once). Returns the last position written."""
         self.con.execute("BEGIN")
@@ -363,60 +440,83 @@ class Store:
             for seq, event in events:
                 body = event.get("task") or event.get("statusUpdate") or {}
                 task = body.get("id") if "task" in event else body.get("taskId")
-                self.con.execute("INSERT OR IGNORE INTO a2a_events(seq, task_id, body) VALUES (?,?,?)",
-                                 (seq, task, json.dumps(event)))
+                self.con.execute(
+                    "INSERT OR IGNORE INTO a2a_events(session_id, seq, task_id, body) VALUES (?,?,?,?)",
+                    (session_id, seq, task, json.dumps(event)),
+                )
             self.con.execute("COMMIT")
         except Exception:
             self.con.execute("ROLLBACK")
             raise
-        return self.event_position()
+        return self.event_position(session_id=session_id)
 
-    def event_position(self) -> int:
-        """The last position written (0: none)."""
-        return self.con.execute("SELECT COALESCE(MAX(seq), 0) FROM a2a_events").fetchone()[0]
+    def event_position(self, session_id: str = "default") -> int:
+        """The last position written for this session (0: none)."""
+        return self.con.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM a2a_events WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
 
-    def events_after(self, cursor: int, task: str | None = None, limit: int = 1000) -> list[tuple[int, dict]]:
+    def events_after(self, cursor: int, task: str | None = None, limit: int = 1000,
+                     session_id: str = "default") -> list[tuple[int, dict]]:
         """The events after `cursor`, in order (of one task, if given)."""
         if task is None:
-            rows = self.con.execute("SELECT seq, body FROM a2a_events WHERE seq > ? ORDER BY seq LIMIT ?",
-                                    (cursor, limit))
+            rows = self.con.execute(
+                "SELECT seq, body FROM a2a_events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                (session_id, cursor, limit),
+            )
         else:
-            rows = self.con.execute("SELECT seq, body FROM a2a_events WHERE seq > ? AND task_id = ? ORDER BY seq "
-                                    "LIMIT ?", (cursor, task, limit))
+            rows = self.con.execute(
+                "SELECT seq, body FROM a2a_events WHERE session_id = ? AND seq > ? AND task_id = ? ORDER BY seq "
+                "LIMIT ?",
+                (session_id, cursor, task, limit),
+            )
         return [(r[0], json.loads(r[1])) for r in rows]
 
-    def task_events(self, task: str, upto: int | None = None) -> list[tuple[int, dict]]:
+    def task_events(self, task: str, upto: int | None = None,
+                    session_id: str = "default") -> list[tuple[int, dict]]:
         """Every event of one task, in order (up to a position, if given)."""
-        rows = self.con.execute("SELECT seq, body FROM a2a_events WHERE task_id = ? AND seq <= ? ORDER BY seq",
-                                (task, upto if upto is not None else 2 ** 62))
+        rows = self.con.execute(
+            "SELECT seq, body FROM a2a_events WHERE session_id = ? AND task_id = ? AND seq <= ? ORDER BY seq",
+            (session_id, task, upto if upto is not None else 2 ** 62),
+        )
         return [(r[0], json.loads(r[1])) for r in rows]
 
-    def task_index(self) -> list[tuple[str, int, str]]:
-        """Every task in the log, most recently updated first: (task id, its last position, its
+    def task_index(self, session_id: str = "default") -> list[tuple[str, int, str]]:
+        """Every task in the session's log, most recently updated first: (task id, its last position, its
         state there)."""
         rows = self.con.execute(
-            "SELECT e.task_id, e.seq, e.body FROM a2a_events e JOIN (SELECT task_id, MAX(seq) AS last FROM a2a_events "
-            "WHERE task_id IS NOT NULL GROUP BY task_id) m ON e.task_id = m.task_id AND e.seq = m.last "
-            "ORDER BY e.seq DESC")
+            "SELECT e.task_id, e.seq, e.body FROM a2a_events e "
+            "JOIN (SELECT task_id, MAX(seq) AS last FROM a2a_events "
+            "      WHERE session_id = ? AND task_id IS NOT NULL GROUP BY task_id) m "
+            "  ON e.task_id = m.task_id AND e.seq = m.last "
+            "WHERE e.session_id = ? "
+            "ORDER BY e.seq DESC",
+            (session_id, session_id),
+        )
         out = []
         for task, seq, body in rows:
             event = json.loads(body)
             out.append((task, seq, (event.get("task") or event.get("statusUpdate"))["status"]["state"]))
         return out
 
-    def context_id(self) -> str | None:
-        """The conversation this store's log is of (None: no event yet)."""
-        row = self.con.execute("SELECT body FROM a2a_events ORDER BY seq LIMIT 1").fetchone()
+    def context_id(self, session_id: str = "default") -> str | None:
+        """The conversation this session's log is of (None: no event yet)."""
+        row = self.con.execute(
+            "SELECT body FROM a2a_events WHERE session_id = ? ORDER BY seq LIMIT 1", (session_id,)
+        ).fetchone()
         if row is None:
             return None
         event = json.loads(row[0])
         body = event.get("task") or event.get("statusUpdate") or event.get("message")
         return body["contextId"]
 
-    def task_ids(self) -> list[str]:
-        """Every task in the log, in the order they were made."""
+    def task_ids(self, session_id: str = "default") -> list[str]:
+        """Every task in the session's log, in the order they were made."""
         return [r[0] for r in self.con.execute(
-            "SELECT task_id FROM a2a_events WHERE task_id IS NOT NULL GROUP BY task_id ORDER BY MIN(seq)")]
+            "SELECT task_id FROM a2a_events WHERE session_id = ? AND task_id IS NOT NULL "
+            "GROUP BY task_id ORDER BY MIN(seq)",
+            (session_id,),
+        )]
 
     def mark_withdrawn(self, timelines: list[str], rows: list[int]) -> None:
         """Mark user messages whose callers withdrew them, in the views of `timelines` (append-only,
@@ -580,19 +680,27 @@ class Store:
             self.con.execute("ROLLBACK")
             raise
 
-    def search(self, query: str, *, limit: int = 5, exclude_rows: Iterable[int] = ()) -> list[dict]:
+    def search(self, query: str, *, limit: int = 5, exclude_rows: Iterable[int] = (),
+               session_id: str | None = None, scope: str = "project") -> list[dict]:
         """Full-text search (SQLite FTS5) over committed history: main's text rows plus merged
         branches' text and tool_result rows, minus withdrawn, harness, and `exclude_rows`
-        (the caller's already-visible working view). Never returns unmerged/running branches."""
+        (the caller's already-visible working view). Never returns unmerged/running branches.
+
+        `scope`: 'project' (default) searches across all sessions in this store; 'session'
+        restricts results to `session_id`."""
+        if scope not in ("project", "session"):
+            raise ValueError(f"search scope must be 'project' or 'session', got {scope!r}")
         q = _fts_query(query, use_or=False)
         if not q:
             return []
         limit = max(1, min(int(limit), 10))
         excluded = sorted({int(r) for r in exclude_rows})
         excl_sql = f" AND t.row_id NOT IN ({','.join('?' * len(excluded))})" if excluded else ""
+        root_filter = " AND session_id = ?" if (scope == "session" and session_id is not None) else ""
+        root_params = (session_id,) if root_filter else ()
         sql = (
             "WITH RECURSIVE committed_tls(timeline_id) AS ("
-            "  SELECT timeline_id FROM timelines WHERE source_id IS NULL "
+            f"  SELECT timeline_id FROM timelines WHERE source_id IS NULL{root_filter} "
             "  UNION ALL "
             "  SELECT t.timeline_id FROM timelines t "
             "  JOIN committed_tls ct ON t.source_id = ct.timeline_id "
@@ -600,8 +708,8 @@ class Store:
             "     OR EXISTS(SELECT 1 FROM transactions tx WHERE tx.kind = 'join' "
             "               AND tx.target = t.timeline_id AND tx.status = 'committed')"
             ") "
-            "SELECT t.row_id, t.owner_timeline, tl.source_id, tl.name AS branch_name, "
-            "       t.role, t.kind, t.tool_name, "
+            "SELECT t.row_id, t.owner_timeline, tl.source_id, tl.session_id, tl.name AS branch_name, "
+            "       t.role, t.kind, t.tool_name, t.ts, "
             "       snippet(turns_fts, 0, '', '', '...', 64) AS snippet, "
             "       bm25(turns_fts) AS rank "
             "FROM turns_fts "
@@ -619,7 +727,7 @@ class Store:
         )
 
         def run(expr: str) -> list[dict]:
-            return [dict(r) for r in self.con.execute(sql, (expr, *excluded, limit))]
+            return [dict(r) for r in self.con.execute(sql, (*root_params, expr, *excluded, limit))]
 
         try:
             hits = run(q)
@@ -633,11 +741,19 @@ class Store:
                 hits = []
         return hits
 
-    def dump(self) -> str:
+    def dump(self, session_id: str | None = None) -> str:
         out = []
-        for t in self.con.execute("SELECT * FROM timelines ORDER BY created_at"):
+        if session_id is None:
+            tls = self.con.execute("SELECT * FROM timelines ORDER BY created_at").fetchall()
+        else:
+            tls = self.con.execute(
+                "SELECT * FROM timelines WHERE session_id=? ORDER BY created_at", (session_id,)
+            ).fetchall()
+        tl_ids = {t["timeline_id"] for t in tls}
+        for t in tls:
             skills = ",".join(s["name"] for s in self.skills_for(t["timeline_id"]))
-            out.append(f"== timeline {t['timeline_id']} source={t['source_id']} status={t['status']} "
+            sess_tag = f" session={t['session_id']}" if t["session_id"] != "default" else ""
+            out.append(f"== timeline {t['timeline_id']}{sess_tag} source={t['source_id']} status={t['status']} "
                        f"skills=[{skills}] join_reason={t['join_reason']} trigger={t['join_trigger']}")
             for r in self.view(t["timeline_id"]):
                 body = r["content"].replace("\n", " ")
@@ -645,6 +761,8 @@ class Store:
                            f"{r['role']:<9} {r['kind']:<11} {r['tool_name'] or '':<16} {body[:110]}")
         for x in self.con.execute("SELECT tx_id, timeline_id, kind, status, target, committed_sql "
                                   "FROM transactions"):
+            if session_id is not None and x["timeline_id"] not in tl_ids:
+                continue
             out.append(f"-- tx {x['tx_id']} {x['kind']} on {x['timeline_id']} target={x['target']} "
                        f"status={x['status']} committed={x['committed_sql']}")
         return "\n".join(out)
