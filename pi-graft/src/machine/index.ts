@@ -1,0 +1,88 @@
+/**
+ * State machines (`@stateforward/hsm.ts`) for timelines, the session, and the scribe.
+ *
+ * Faithful TypeScript port of `graft/machine/__init__.py`.
+ */
+
+export {
+  Deferred,
+  ask,
+  contextToAbortSignal,
+  described,
+  hsmRuntime,
+  isDeferred,
+  send,
+} from "./plumbing.js";
+export { Machines } from "./registry.js";
+export { SCRIBE, Scribe } from "./scribe.js";
+export { SESSION, Session } from "./session.js";
+export { BACKGROUND, TIMELINE } from "./timeline.js";
+export {
+  Timeline,
+  answerPending,
+  branchRefusal,
+  branchRefusalNotWritten,
+  branchWhy,
+  cancelRefusal,
+  cancelRowsIo,
+  decline,
+  declineWhy,
+  dropBranch,
+  preparationCrashed,
+  refuseBranchCall,
+  refuseCancelCall,
+} from "./timeline_ops.js";
+export {
+  Aborted,
+  Branch,
+  CANCELLED,
+  CLOSED_TEXT,
+  Cancel,
+  CancelCall,
+  CancelledError,
+  GraftState,
+  JoinState,
+  MAX_JOIN_ATTEMPTS,
+  MAX_LOST,
+  MAX_STOP_ATTEMPTS,
+  MAX_WRITE_ATTEMPTS,
+  MESSAGES,
+  REQUESTS,
+  RETURNED,
+  Request,
+  RequestState,
+  StepState,
+  Submission,
+  TURN,
+  TaskRecord,
+  ToolCall,
+  TransitionRefused,
+  Unwritten,
+  Waiter,
+  a2a_CANCELED,
+  a2a_COMPLETED,
+  a2a_FAILED,
+  a2a_INPUT_REQUIRED,
+  a2a_SUBMITTED,
+  a2a_WORKING,
+  makeMode,
+  makeQueuedJoin,
+  makeRunOutcome,
+  type BranchResult,
+  type CancelResult,
+  type GraftPlan,
+  type Host,
+  type Mode,
+  type Prepared,
+  type QueuedJoin,
+  type RecoverArgs,
+  type Rested,
+  type RunOutcome,
+  type ScribeAction,
+  type ScribeHost,
+  type ScribeNote,
+  type SessionHost,
+  type TimelineHost,
+  type TimelineRole,
+  type ToolUseLike,
+} from "./types.js";

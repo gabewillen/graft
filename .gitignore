@@ -25,3 +25,7 @@ runs/
 .claude/
 .graft/
 .DS_Store
+
+# Node / TypeScript
+node_modules/
+pi-graft/dist/
