@@ -265,9 +265,11 @@ def test_a_malformed_or_oversized_merge_call_still_ends_the_turn_but_main_reads_
 
 
 def test_a_fork_entry_reason_over_the_bound_refuses_the_call():
-    from graft.harness import REASON_CHARS, branch_entries
-    _, v = branch_entries({"current": {"skills": ["website"], "messages": [], "reason": "x" * (REASON_CHARS + 1)}})
-    assert v[0] == f"current: reason is {REASON_CHARS + 1} characters long; give at most {REASON_CHARS}"
+    from graft.harness import FORK_REASON_CHARS, branch_entries
+    _, ok = branch_entries({"current": {"skills": ["website"], "messages": [], "reason": "x" * FORK_REASON_CHARS}})
+    assert ok == []
+    _, v = branch_entries({"current": {"skills": ["website"], "messages": [], "reason": "x" * (FORK_REASON_CHARS + 1)}})
+    assert v[0] == f"current: reason is {FORK_REASON_CHARS + 1} characters long; give at most {FORK_REASON_CHARS}"
 
 
 def test_an_entry_with_no_messages_and_no_reason_is_refused_in_the_model_loop(tmp_path):
@@ -308,7 +310,7 @@ def test_main_text_beside_its_fork_call_is_no_reply_of_the_branch(tmp_path):
 
 
 def test_the_schema_bounds_match_the_harness_bounds():
-    from graft.harness import MAX_MESSAGES, REASON_CHARS
+    from graft.harness import FORK_REASON_CHARS, MAX_MESSAGES, REASON_CHARS
     from graft.skills import JOIN_TOOL, MESSAGES, REASON
     assert MESSAGES["maxItems"] == MAX_MESSAGES
-    assert REASON["maxLength"] == REASON_CHARS == JOIN_TOOL["inputSchema"]["properties"]["reason"]["maxLength"]
+    assert REASON["maxLength"] == FORK_REASON_CHARS and JOIN_TOOL["inputSchema"]["properties"]["reason"]["maxLength"] == REASON_CHARS

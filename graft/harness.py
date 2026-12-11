@@ -76,7 +76,7 @@ from .machine import (CANCELLED, MAX_JOIN_ATTEMPTS, Cancel, CancelCall, Branch, 
                       Prepared, QueuedJoin, RunOutcome, ToolCall, TransitionRefused, Unwritten, described)
 from .providers import Provider, prefix_nonce, window_tokens_for
 from .skills import (BASE_SYSTEM, BRANCH_ID_PATTERN, BUILTIN, MAX_MESSAGES, MIN_BRANCH_SKILLS_TO_FORK,
-                     REASON_CHARS, SUB_BRANCH_INSTRUCTIONS, SUB_DETACHED_BRANCH_INSTRUCTIONS,
+                     FORK_REASON_CHARS, REASON_CHARS, SUB_BRANCH_INSTRUCTIONS, SUB_DETACHED_BRANCH_INSTRUCTIONS,
                      skill_instructions, skill_listing)
 from .tools import CallToolResult, Tool, ToolContext, by_name, invoke_tool
 
@@ -340,8 +340,8 @@ def _entry(e: object, label: str, focus: bool, v: list[str]) -> BranchEntry | No
     if reason is not None and not isinstance(reason, str):
         v.append(f"{label}: reason must be a string (your own words for what this branch is for)")
         reason = None
-    if reason is not None and len(reason) > REASON_CHARS:
-        v.append(f"{label}: reason is {len(reason)} characters long; give at most {REASON_CHARS}")
+    if reason is not None and len(reason) > FORK_REASON_CHARS:
+        v.append(f"{label}: reason is {len(reason)} characters long; give at most {FORK_REASON_CHARS}")
         reason = None
     reason = reason if reason and reason.strip() else None
     blank = isinstance(e.get("reason"), str) and not e["reason"].strip()

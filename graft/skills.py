@@ -25,7 +25,8 @@ S = {"type": "string"}
 INTS = {"type": "array", "items": {"type": "integer"}}
 STRS = {"type": "array", "items": {"type": "string"}}
 
-REASON_CHARS = 2000  # the longest `reason` a fork entry or a merge call may give
+REASON_CHARS = 2000  # the longest `reason` a merge call may give
+FORK_REASON_CHARS = 16000  # the longest `reason` a fork entry may give: a handoff carries the branch's whole brief
 MAX_MESSAGES = 50  # the most items a fork entry's `messages` may name
 
 LOAD_SKILL_TOOL = {
@@ -61,7 +62,7 @@ BRANCH_ID_PATTERN = "^[a-z0-9][a-z0-9-]{0,31}$"
 MESSAGES = {"type": "array", "maxItems": MAX_MESSAGES, "items": {"type": "integer"},
             "description": "The integer row ids (the [#id] numbers shown on messages) of the messages "
                            "this branch starts from. It may be empty if you give a reason."}
-REASON = {"type": "string", "maxLength": REASON_CHARS, "description": "Your own words for this branch: the part it does, and anything "
+REASON = {"type": "string", "maxLength": FORK_REASON_CHARS, "description": "Your own words for this branch: the part it does, and anything "
                                            "it needs to know that the messages do not say."}
 BRANCH_ENTRY = obj({"id": {"type": "string", "pattern": BRANCH_ID_PATTERN}, "skills": STRS,
                    "messages": MESSAGES, "reason": REASON}, ["skills", "messages"])
