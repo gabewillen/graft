@@ -136,8 +136,9 @@ export function coexistForkTool(base: ToolDefinition): ToolDefinition {
     name: base.name,
     description:
       "Fork yourself in one call while staying on main. `current`: a new branch that talks " +
-      "with the user for one turn; `detached`: new branches that work out of sight in parallel; " +
-      "give either or both. Every branch keeps your active workspace tools automatically. " +
+      "with the user for one turn (a single branch always goes here); `detached`: new branches " +
+      "that work out of sight in parallel, only when the call starts two or more branches. " +
+      "Every branch keeps your active workspace tools automatically. " +
       "Each branch optionally names catalog `skills` to load (omit or pass `[]` for a plain " +
       "branch), the `messages` row ids it starts from, your `reason`, and optionally its `id`.",
     inputSchema: obj(
@@ -159,7 +160,9 @@ lookups that answer the user or decide how to route (a few reads, a status comma
 - any request that matches a catalog skill below: name that skill in the branch's \`skills\` so
   its full instructions load there. Never read a catalog skill's SKILL.md on main to follow it
   yourself; fork with it instead.
-Independent parts go to parallel \`detached\` branches in one \`fork\` call.
+ONE BRANCH IS CURRENT. Work that needs one branch goes in \`current\`, long or not: it works in
+front of the user and merges back when done. Use \`detached\` only when one \`fork\` call starts
+two or more branches that run in parallel; a lone detached branch is refused.
 
 MAIN, CURRENT AND DETACHED. Think of it as git: main is the line you hold, and HEAD is the
 conversation with the user. A \`current\` branch takes HEAD for one turn (talking directly with
@@ -180,7 +183,8 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
 - \`current\`: at most one branch, talking with the user this turn. Accepts optional \`wake\`
   (default \`true\`): set \`wake: false\` when this branch finishes the user's turn (or asks them a
   question) and main does not need a follow-up step; keep \`wake: true\` for multi-stage follow-up.
-- \`detached\`: parallel branches working out of sight; never assign two branches conflicting edits.
+- \`detached\`: branches working out of sight, only in a call that starts two or more branches
+  (never a lone detached branch); never assign two branches conflicting edits.
 Call \`fork\` on its own (only \`stop\` may accompany it). After a call with no \`current\` branch,
 briefly tell the user what you started.
 

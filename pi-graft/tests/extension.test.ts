@@ -110,6 +110,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
 });
 
 import graftExtension, { parseMinBranchSkills } from "../src/extension.js";
+import { LONE_DETACHED } from "../src/harness.js";
 
 const cleanupDirs: string[] = [];
 
@@ -672,6 +673,12 @@ describe("graftExtension (Option B Pi extension)", () => {
                       skills: [],
                       messages: [1],
                       reason: "run slow bash",
+                    },
+                    {
+                      id: "bg-runner-2",
+                      skills: [],
+                      messages: [1],
+                      reason: "run slow bash too",
                     },
                   ],
                 },
@@ -1275,6 +1282,57 @@ Follow the signed release checklist step by step.
       .join("\n");
     expect(branchWidgetLines).toContain("plain-check [current]");
     expect(branchWidgetLines).not.toContain("[current: -]");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("refuses a lone detached branch on main and starts it as current once main resends it", async () => {
+    const cwd = makeTempDir();
+    let mainStep = 0;
+    const seenResults: string[] = [];
+    const entry = { id: "solo", skills: [], messages: [1], reason: "do the one part" };
+
+    const harness = createMockHarness(cwd, (model, ctx) => {
+      const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
+      if (toolNames.has("fork")) {
+        mainStep += 1;
+        for (const m of ctx.messages ?? []) {
+          if ((m as any).role === "toolResult") {
+            seenResults.push(JSON.stringify((m as any).content));
+          }
+        }
+        const args: Record<string, any> | null = mainStep === 1 ? { detached: [entry] } : mainStep === 2 ? { current: { ...entry, wake: false } } : null;
+        if (args !== null) {
+          const msg = makeAssistantMsg(
+            model,
+            [{ type: "toolCall", id: `fork-${mainStep}`, name: "fork", arguments: args }],
+            { stopReason: "toolUse" },
+          );
+          return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
+        }
+        const msg = makeAssistantMsg(model, []);
+        return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+      }
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Did the one part." }]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    const res = (await harness.emit("input", {
+      type: "input",
+      text: "do one thing",
+      source: "interactive",
+    })) as InputEventResult;
+    expect(res).toEqual({ action: "handled" });
+
+    expect(seenResults.join("\n")).toContain(LONE_DETACHED);
+    const activities = harness.sentMessages
+      .filter((m) => m.customType === "graft-activity")
+      .map((m) => JSON.stringify(m.details ?? m.content))
+      .join("\n");
+    expect(activities).toContain("fork -> solo (current)");
+    expect(activities).not.toContain("fork -> solo (detached");
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });

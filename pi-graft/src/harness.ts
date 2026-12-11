@@ -154,6 +154,8 @@ export class Ran {
 export const NOT_RUN_INTERRUPTED = new NotRun("not executed: the turn was interrupted");
 export const NOT_RUN_JOINING = new NotRun("not executed: this branch is merging");
 export const NOT_RUN_BESIDE_BRANCH = new NotRun("not executed: call fork on its own");
+export const LONE_DETACHED =
+  "a single branch goes in `current`, not `detached`: use `detached` only when one call starts two or more branches";
 
 export const CANCELLED_WHILE_RUNNING = new Ran(
   "stopped while running: it may have acted, or may still act",
@@ -2967,6 +2969,12 @@ export class Host implements MachineHost {
       ...given,
       ...entries.flatMap((e, i) => perEntry[i].map((x) => `${e.label}: ${x}`)),
     ];
+    // Co-existing with a host (Pi), main forks one branch as `current`: `detached` is for two or
+    // more branches at once. A detached branch's own children are detached by necessity.
+    const coexist = this.baseTools.length > 0 || this.allowEmptySkills;
+    if (coexist && this.store.timeline(src)?.source_id == null && entries.length === 1 && !entries[0].focus) {
+      violations.push(LONE_DETACHED);
+    }
 
     if (violations.length === 0 && this.beforeFork !== null) {
       const totalBranchesRow = this.store.db
