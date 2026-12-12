@@ -555,6 +555,54 @@ export function fromPiAssistantMessage(msg: AssistantMessage): ContentBlock[] {
   return blocks;
 }
 
+/** Waits before each retry of a model call that failed transiently: three retries, then the error stands. */
+export const RETRY_DELAYS_MS: readonly number[] = [2000, 8000, 20000];
+
+const TRANSIENT_MODEL_ERROR =
+  /\b(408|425|429|500|502|503|504|529)\b|rate.?limit|too many requests|overloaded|unavailable|resource.?exhausted|quota|timed? ?out|timeout|deadline|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|fetch failed|network|connection|internal (server )?error|try again/i;
+
+/** An error from a model call, marked with whether any text or tool call had streamed before it. */
+export function modelError(message: string, streamed: boolean): Error {
+  const err = new Error(message);
+  (err as Error & { streamed?: boolean }).streamed = streamed;
+  return err;
+}
+
+/**
+ * Whether a failed model call may be retried: a model error (see `modelError`) raised before any text
+ * or tool call streamed (a retry would show the user the same output twice), not an abort, that reads
+ * as a rate limit, overload, timeout or network fault rather than a bad request such as a context
+ * overflow.
+ */
+export function isTransientModelError(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name === "AbortError") {
+    return false;
+  }
+  if ((err as Error & { streamed?: boolean }).streamed !== false) {
+    return false;
+  }
+  if (/context|too long|maximum.*tokens|token limit/i.test(err.message)) {
+    return false;
+  }
+  return TRANSIENT_MODEL_ERROR.test(err.message);
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const aborted = () => {
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", aborted);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", aborted, { once: true });
+  });
+}
+
 export interface PiModelProviderOptions {
   modelRegistry: Pick<ModelRegistry, "find" | "getAvailable" | "getAll" | "streamSimple">;
   model?: Model<Api>;
@@ -659,6 +707,25 @@ export class PiModelProvider extends BaseProvider {
     tools: readonly ToolDefinition[],
     options: ProviderCallOptions = {},
   ): Promise<ProviderResponse> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this._callOnce(system, messages, tools, options);
+      } catch (err) {
+        const delay = RETRY_DELAYS_MS[attempt];
+        if (delay === undefined || !isTransientModelError(err) || options.signal?.aborted) {
+          throw err;
+        }
+        await sleep(delay, options.signal);
+      }
+    }
+  }
+
+  private async _callOnce(
+    system: string,
+    messages: readonly NeutralMessage[],
+    tools: readonly ToolDefinition[],
+    options: ProviderCallOptions,
+  ): Promise<ProviderResponse> {
     if (options.signal?.aborted) {
       const err = new Error("Aborted");
       err.name = "AbortError";
@@ -704,7 +771,10 @@ export class PiModelProvider extends BaseProvider {
           err.name = "AbortError";
           throw err;
         }
-        throw new Error(ev.error.errorMessage || `Model stream error (${targetModel.provider}/${targetModel.id})`);
+        throw modelError(
+          ev.error.errorMessage || `Model stream error (${targetModel.provider}/${targetModel.id})`,
+          streamedText !== "" || streamedToolCalls.length > 0,
+        );
       }
     }
 
@@ -735,7 +805,10 @@ export class PiModelProvider extends BaseProvider {
         throw err;
       }
       if (finalMessage.stopReason === "error") {
-        throw new Error(finalMessage.errorMessage || `Model call failed (${targetModel.id})`);
+        throw modelError(
+          finalMessage.errorMessage || `Model call failed (${targetModel.id})`,
+          streamedText !== "" || streamedToolCalls.length > 0,
+        );
       }
       blocks = fromPiAssistantMessage(finalMessage);
       if (finalMessage.usage) {

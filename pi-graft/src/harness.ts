@@ -154,6 +154,8 @@ export class Ran {
 export const NOT_RUN_INTERRUPTED = new NotRun("not executed: the turn was interrupted");
 export const NOT_RUN_JOINING = new NotRun("not executed: this branch is merging");
 export const NOT_RUN_BESIDE_BRANCH = new NotRun("not executed: call fork on its own");
+/** How much of a branch's error its merge result quotes. */
+export const FAILURE_CHARS = 600;
 export const LONE_DETACHED =
   "a single branch goes in `current`, not `detached`: use `detached` only when one call starts two or more branches";
 
@@ -220,10 +222,11 @@ export interface MergeResultOptions {
   dropped: string | null;
   running: string;
   empty?: boolean;
+  error?: string | null;
 }
 
 export function mergeResult(opts: MergeResultOptions): string {
-  const { name, reason, focus, ran, dropped, running, empty = false } = opts;
+  const { name, reason, focus, ran, dropped, running, empty = false, error = null } = opts;
   const above = empty ? "" : " above";
   let head: string;
   if (reason === CANCELLED) {
@@ -235,6 +238,7 @@ export function mergeResult(opts: MergeResultOptions): string {
   } else if (reason === "failed") {
     head =
       `${name} merged after it failed` +
+      (error ? ` (${error})` : "") +
       (empty ? "." : ": what you did there before it failed is in the messages above.") +
       " Tell the user, in your own words, what happened.";
   } else if (reason === "out_of_scope") {
@@ -786,6 +790,8 @@ export class Host implements MachineHost {
   readonly joinFallbacks: Array<Record<string, unknown>> = [];
   private readonly _afterCompaction = new Map<string, Record<string, unknown>>();
   private readonly _ranToolIds = new Set<string>();
+  /** Why a branch's run failed (its error, or a spent step budget), kept until its merge result reports it. */
+  private readonly failures = new Map<string, string>();
   private readonly _onTextDelta?: (ev: TextDeltaEvent) => void;
   private readonly _onThinkingDelta?: (ev: ThinkingDeltaEvent) => void;
   private readonly _onBranchEvent?: (ev: BranchLifecycleEvent) => void;
@@ -1371,7 +1377,12 @@ export class Host implements MachineHost {
   }
 
   graftFailed(tl: string, error: unknown): void {
-    this.trace(`[${tl}] run failed -> join failed: ${described(error)}`);
+    const text = described(error);
+    this.trace(`[${tl}] run failed -> join failed: ${text}`);
+    this.failures.set(
+      tl,
+      `its run raised: ${text.length > FAILURE_CHARS ? `${text.slice(0, FAILURE_CHARS)}…` : text}`,
+    );
   }
 
   abandonBranch(src: string, grafts: string[]): void {
@@ -2067,6 +2078,10 @@ export class Host implements MachineHost {
     }
 
     this.trace(`[${tl}] step budget exhausted`);
+    this.failures.set(
+      tl,
+      `it used all ${this.maxSteps} model steps a turn may take before it finished; fork again to go on`,
+    );
     return makeRunOutcome("exhausted");
   }
 
@@ -2339,6 +2354,8 @@ export class Host implements MachineHost {
     const focus = this.store.skillsFor(child).some((k) => k.name === "merge");
     const ran = reason === CANCELLED ? this.toolsRun(child, closing) : [];
     const runningNote = this._runningNote(running);
+    const error = reason === "failed" ? (this.failures.get(child) ?? null) : null;
+    this.failures.delete(child);
     const fullResult = mergeResult({
       name,
       reason,
@@ -2347,6 +2364,7 @@ export class Host implements MachineHost {
       dropped: null,
       running: runningNote,
       empty: rows.length === 0,
+      error,
     });
     if (this.windowTokens === null) {
       return [rows, fullResult];
@@ -2372,6 +2390,7 @@ export class Host implements MachineHost {
           ran,
           running: runningNote,
           empty: false,
+          error,
           dropped:
             `Only your last reply there is above: the rest of what you did in ${name} did not fit in your ` +
             "context and stays in that branch's frozen timeline; say so if asked.",
@@ -2389,6 +2408,7 @@ export class Host implements MachineHost {
           ran,
           running: runningNote,
           empty: true,
+          error,
           dropped:
             `What you did in ${name} did not fit in your context and stays in that branch's frozen ` +
             "timeline; say so if asked.",

@@ -320,7 +320,7 @@ describe("PiModelProvider stream & context translation", () => {
     const model = makeTestModel();
     const errMsg = makeAssistantMsg(model, [], {
       stopReason: "error",
-      errorMessage: "rate limit exceeded",
+      errorMessage: "invalid request: unknown field",
     });
     const provider = new PiModelProvider({
       modelRegistry: {
@@ -335,7 +335,7 @@ describe("PiModelProvider stream & context translation", () => {
 
     await expect(
       provider.call("sys", [{ role: "user", content: [{ type: "text", text: "hi" }] }], []),
-    ).rejects.toThrow("rate limit exceeded");
+    ).rejects.toThrow("invalid request: unknown field");
 
     const ac = new AbortController();
     ac.abort();
