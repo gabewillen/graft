@@ -54,10 +54,11 @@ import { PiModelProvider } from "./providers.js";
 import { MIN_BRANCH_SKILLS_TO_FORK, loadSkills } from "./skills.js";
 
 /**
- * The model steps one turn of a timeline may take. Pi's own agent has no such cap and its work runs
- * long (a build-and-verify lane takes 30+ steps), so 25 cut every such branch off unfinished.
+ * The model steps one turn of a timeline may take: none for main and a current branch (the user is
+ * there to stop them, as with Pi's own agent), and none for a detached branch unless its fork entry
+ * gives `steps`.
  */
-export const BRANCH_STEPS = 150;
+export const STEP_LIMIT = Number.POSITIVE_INFINITY;
 
 export interface ActiveBranchInfo {
   timeline: string;
@@ -697,7 +698,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
         baseTools: activeToolNames,
         allowEmptySkills: true,
         skills,
-        maxSteps: BRANCH_STEPS,
+        maxSteps: STEP_LIMIT,
         seeder: null,
         beforeFork: observeFork,
         minBranchSkillsToFork: minSkills,

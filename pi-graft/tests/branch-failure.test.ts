@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as a2a from "../src/a2a.js";
 import { GraftAgent, userMessage } from "../src/agent.js";
 import { Store, type NeutralMessage, type Skill } from "../src/db.js";
+import { branchEntries } from "../src/harness.js";
 import {
   FakeProvider,
   PiModelProvider,
@@ -96,6 +97,82 @@ describe("a branch that fails says why in its merge result", () => {
     }, 5);
     expect(merged).toContain("reader merged after it failed (its run raised:");
     expect(merged).toContain("thinking signature invalid");
+  });
+});
+
+describe("step limits: none on main and current, optional per detached branch", () => {
+  it("lets a current branch run past any fixed budget when the host sets none", async () => {
+    const { merged, branchStep } = await mergeTextAfter(
+      (step) =>
+        (step <= 40
+          ? [{ type: "tool_use", id: `rn-${step}`, name: "read_note", input: { key: `k${step}` } }]
+          : [{ type: "text", text: "Read all forty notes." }]) as never,
+      Number.POSITIVE_INFINITY,
+    );
+    expect(branchStep).toBe(41);
+    expect(merged).toContain("reader merged");
+    expect(merged).not.toContain("failed");
+  });
+
+  it("stops a detached branch at the steps its fork entry gave it and says so to main", async () => {
+    let mainStep = 0;
+    let branchStep = 0;
+    let merged = "";
+    const provider = new FakeProvider((_sys, msgs, tlTools) => {
+      if (isMain(tlTools)) {
+        mainStep += 1;
+        if (mainStep === 1) {
+          return [
+            {
+              type: "tool_use",
+              id: "fork-d",
+              name: "fork",
+              input: {
+                detached: [
+                  { id: "probe", skills: ["notes"], messages: [firstUserRow(msgs)], reason: "probe", steps: 2 },
+                ],
+              },
+            },
+          ];
+        }
+        if (mainStep === 2) return [{ type: "text", text: "Probing in the background." }];
+        merged = lastText(msgs);
+        return [{ type: "text", text: "The probe stopped early." }];
+      }
+      branchStep += 1;
+      return [{ type: "tool_use", id: `rn-${branchStep}`, name: "read_note", input: { key: "x" } }];
+    });
+    const store = new Store(":memory:");
+    const agent = new GraftAgent(store, provider, {
+      tools,
+      config: { skills, maxSteps: Number.POSITIVE_INFINITY },
+    });
+    await agent.start();
+    try {
+      const initial = await agent.send(userMessage("probe the notes"));
+      for await (const _ev of agent.subscribe({ id: initial.task.id })) {
+        // drain until the wake after the detached merge completes the task
+      }
+      expect(branchStep).toBe(2);
+      expect(merged).toContain(
+        "probe merged after it failed (it used all 2 model steps you gave it (`steps`) before it finished",
+      );
+    } finally {
+      await agent.close();
+      store.close();
+    }
+  });
+
+  it("takes steps only on a detached entry, as a whole number of at least 1", () => {
+    const base = { skills: [], messages: [1], reason: "r" };
+    expect(branchEntries({ detached: [{ ...base, steps: 5 }] })[0][0].steps).toBe(5);
+    expect(branchEntries({ detached: [{ ...base }] })[0][0].steps).toBeNull();
+    for (const bad of [0, 2.5, "3"]) {
+      const [, violations] = branchEntries({ detached: [{ ...base, steps: bad }] });
+      expect(violations.join("\n")).toContain("steps must be a whole number of at least 1");
+    }
+    const [, onCurrent] = branchEntries({ current: { ...base, steps: 5 } });
+    expect(onCurrent.join("\n")).toContain('unknown field "steps"');
   });
 });
 

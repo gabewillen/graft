@@ -80,12 +80,26 @@ export const REASON: Record<string, unknown> = {
     "it needs to know that the messages do not say.",
 };
 
+/**
+ * A detached branch's optional step limit: the most model steps its run may take. Main and a current
+ * branch have none (the user is there to stop them); a detached branch has none unless given one.
+ */
+export const STEPS: Record<string, unknown> = {
+  type: "integer",
+  minimum: 1,
+  description:
+    "Detached branch only, optional: the most model steps (model calls) this branch may take " +
+    "before it stops and merges back unfinished. Omit for no limit; set one when the part is " +
+    "small or could loop (a probe, a search, a single check).",
+};
+
 export const BRANCH_ENTRY = obj(
   {
     id: { type: "string", pattern: BRANCH_ID_PATTERN },
     skills: STRS,
     messages: MESSAGES,
     reason: REASON,
+    steps: STEPS,
   },
   ["skills", "messages"],
 );
@@ -116,6 +130,7 @@ export const COEXIST_BRANCH_ENTRY = obj(
     skills: STRS,
     messages: MESSAGES,
     reason: REASON,
+    steps: STEPS,
   },
   ["messages"],
 );
@@ -184,7 +199,10 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
   (default \`true\`): set \`wake: false\` when this branch finishes the user's turn (or asks them a
   question) and main does not need a follow-up step; keep \`wake: true\` for multi-stage follow-up.
 - \`detached\`: branches working out of sight, only in a call that starts two or more branches
-  (never a lone detached branch); never assign two branches conflicting edits.
+  (never a lone detached branch); never assign two branches conflicting edits. Each accepts an
+  optional \`steps\` (an integer): the most model steps it may take before it merges back
+  unfinished. Omit it for no limit; set one for a small part or one that could loop. Main and a
+  \`current\` branch have no step limit.
 Call \`fork\` on its own (only \`stop\` may accompany it). After a call with no \`current\` branch,
 briefly tell the user what you started.
 

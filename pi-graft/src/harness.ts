@@ -371,11 +371,12 @@ export interface BranchEntry {
   messages: number[];
   reason: string | null;
   wake: boolean;
+  steps: number | null;
 }
 
 export type ForkEntry = BranchEntry;
 
-const ENTRY_FIELDS: ReadonlySet<string> = new Set(["id", "skills", "messages", "reason"]);
+const ENTRY_FIELDS: ReadonlySet<string> = new Set(["id", "skills", "messages", "reason", "steps"]);
 const CURRENT_ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "id",
   "skills",
@@ -383,7 +384,7 @@ const CURRENT_ENTRY_FIELDS: ReadonlySet<string> = new Set([
   "reason",
   "wake",
 ]);
-const ENTRY_SHAPE = "{id?, skills, messages, reason?}";
+const ENTRY_SHAPE = "{id?, skills, messages, reason?, steps?}";
 const CURRENT_ENTRY_SHAPE = "{id?, skills, messages, reason?, wake?}";
 
 function echo(value: unknown): string {
@@ -537,7 +538,15 @@ function parseEntry(
       violations.push(`${label}: wake must be a boolean (true or false)`);
     }
   }
-  return { label, raw: e, name, skills, focus, messages, reason, wake };
+  let steps: number | null = null;
+  if (!focus && e.steps !== undefined && e.steps !== null) {
+    if (typeof e.steps === "number" && Number.isInteger(e.steps) && e.steps >= 1) {
+      steps = e.steps;
+    } else {
+      violations.push(`${label}: steps must be a whole number of at least 1 (or left out for no limit)`);
+    }
+  }
+  return { label, raw: e, name, skills, focus, messages, reason, wake, steps };
 }
 
 export function branchEntries(args: unknown): [BranchEntry[], string[]] {
@@ -790,6 +799,8 @@ export class Host implements MachineHost {
   readonly joinFallbacks: Array<Record<string, unknown>> = [];
   private readonly _afterCompaction = new Map<string, Record<string, unknown>>();
   private readonly _ranToolIds = new Set<string>();
+  /** The step limit a fork gave each detached branch (its entry's `steps`); a branch absent here has `maxSteps`. */
+  private readonly stepLimits = new Map<string, number>();
   /** Why a branch's run failed (its error, or a spent step budget), kept until its merge result reports it. */
   private readonly failures = new Map<string, string>();
   private readonly _onTextDelta?: (ev: TextDeltaEvent) => void;
@@ -1931,7 +1942,9 @@ export class Host implements MachineHost {
     await this.mayContinue(tl);
     await this.maybeCompact(tl, signal);
 
-    for (let step = 0; step < this.maxSteps; step++) {
+    const given = this.stepLimits.get(tl);
+    const limit = given ?? this.maxSteps;
+    for (let step = 0; step < limit; step++) {
       await this.mayContinue(tl);
       const rows = this.store.workingView(tl);
       const violations = validate(rows, tl);
@@ -2080,7 +2093,9 @@ export class Host implements MachineHost {
     this.trace(`[${tl}] step budget exhausted`);
     this.failures.set(
       tl,
-      `it used all ${this.maxSteps} model steps a turn may take before it finished; fork again to go on`,
+      given !== undefined
+        ? `it used all ${limit} model steps you gave it (\`steps\`) before it finished; fork again, with more steps or none, to go on`
+        : `it used all ${limit} model steps a turn may take before it finished; fork again to go on`,
     );
     return makeRunOutcome("exhausted");
   }
@@ -3125,6 +3140,12 @@ export class Host implements MachineHost {
     for (let i = 0; i < ids.length; i++) {
       nameMap[ids[i]] = drawnNames[i];
       wakeMap[ids[i]] = entries[i].wake;
+      const steps = entries[i].steps;
+      if (steps !== null) {
+        this.stepLimits.set(ids[i], steps);
+      } else {
+        this.stepLimits.delete(ids[i]);
+      }
       canForkMap[ids[i]] = resolvedSkills[i][1];
     }
 
