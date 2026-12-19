@@ -10,6 +10,7 @@ import {
   loadSkills,
   skillInstructions,
   skillListing,
+  syncSkills,
   validateSkillTree,
   type Skill,
 } from "../src/skills.js";
@@ -199,5 +200,89 @@ body
         { name: "badchild", description: "x", instructions: "", tools: [], parent: "fork" },
       ]),
     ).toThrow(/built-in skill/);
+  });
+
+  it("upgrades existing SQLite DBs with legacy bare fork/stop/search/merge tool links via syncSkills", () => {
+    // Simulate an older DB written before the `graft_` prefix cutover.
+    store.addSkill({
+      name: "fork",
+      description: "Legacy fork skill",
+      instructions: "Legacy fork instructions calling `fork` and `stop`.",
+      tools: [
+        { name: "fork", description: "Legacy fork", inputSchema: { type: "object", properties: {} } },
+        { name: "stop", description: "Legacy stop", inputSchema: { type: "object", properties: {} } },
+      ],
+    });
+    store.addSkill({
+      name: "merge",
+      description: "Legacy merge skill",
+      instructions: "Legacy merge instructions calling `merge`.",
+      tools: [
+        { name: "merge", description: "Legacy merge", inputSchema: { type: "object", properties: {} } },
+      ],
+    });
+    store.addSkill({
+      name: "detached",
+      description: "Legacy detached skill",
+      instructions: "Legacy detached instructions calling `merge`.",
+      tools: [
+        { name: "merge", description: "Legacy merge", inputSchema: { type: "object", properties: {} } },
+      ],
+    });
+    store.addSkill({
+      name: "search",
+      description: "Legacy search skill",
+      instructions: "Legacy search instructions calling `search`.",
+      tools: [
+        { name: "search", description: "Legacy search", inputSchema: { type: "object", properties: {} } },
+      ],
+    });
+
+    store.createTimeline("o", null, ["fork", "search"]);
+    store.createTimeline("c1", "o", ["merge", "search"], "joined", "old-cur");
+    store.createTimeline("c2", "o", ["detached"], "joined", "old-det");
+
+    const skillIdsBefore = Object.fromEntries(
+      (
+        store.db
+          .prepare("SELECT name, skill_id FROM skills")
+          .all() as Array<{ name: string; skill_id: number }>
+      ).map((r) => [r.name, r.skill_id]),
+    );
+
+    expect(new Set(store.toolsFor("o").map((t) => t.name))).toEqual(
+      new Set(["fork", "stop", "search"]),
+    );
+    expect(new Set(store.toolsFor("c1").map((t) => t.name))).toEqual(
+      new Set(["merge", "search"]),
+    );
+
+    // Opening the existing DB and running syncSkills upgrades built-ins in-place without FK errors.
+    syncSkills(store, { read: toolDef("read") }, []);
+
+    const skillIdsAfter = Object.fromEntries(
+      (
+        store.db
+          .prepare("SELECT name, skill_id FROM skills")
+          .all() as Array<{ name: string; skill_id: number }>
+      ).map((r) => [r.name, r.skill_id]),
+    );
+    expect(skillIdsAfter).toEqual(skillIdsBefore);
+
+    expect(new Set(store.toolsFor("o").map((t) => t.name))).toEqual(
+      new Set(["graft_fork", "graft_stop", "graft_search"]),
+    );
+    expect(new Set(store.toolsFor("c1").map((t) => t.name))).toEqual(
+      new Set(["graft_merge", "graft_search"]),
+    );
+    expect(new Set(store.toolsFor("c2").map((t) => t.name))).toEqual(
+      new Set(["graft_merge"]),
+    );
+
+    const forkInstr = skillInstructions(store, ["fork"]);
+    expect(forkInstr).toContain("`graft_fork`");
+    expect(forkInstr).toContain("`graft_stop`");
+    expect(skillInstructions(store, ["search"])).toContain("`graft_search`");
+    expect(skillInstructions(store, ["merge"])).toContain("`graft_merge`");
   });
 });

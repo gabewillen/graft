@@ -54,8 +54,14 @@ import {
   type HsmEvent,
 } from "./machine/plumbing.js";
 import { toPiContext } from "./providers.js";
+import {
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
+  RESERVED,
+} from "./tools.js";
 
-const GRAFT_OWN_TOOLS: ReadonlySet<string> = new Set(["fork", "stop", "search", "merge"]);
+const GRAFT_OWN_TOOLS: ReadonlySet<string> = RESERVED;
 
 const FALLBACK_MODEL: Pick<Model<Api>, "api" | "provider" | "id"> = {
   api: "anthropic-messages",
@@ -429,12 +435,12 @@ export class PiGraftBridge {
       params !== null && typeof params === "object" && !Array.isArray(params)
         ? (params as Record<string, unknown>)
         : {};
-    const use: ToolUseLike = { id: toolCallId, name: "fork", input: inputObj };
+    const use: ToolUseLike = { id: toolCallId, name: GRAFT_TOOL_FORK, input: inputObj };
 
-    // Ensure the assistant's `fork` tool_use exists in SQLite (handles direct tool invocations too).
+    // Ensure the assistant's `graft_fork` tool_use exists in SQLite (handles direct tool invocations too).
     if (!this._recordedToolUseIds.has(toolCallId)) {
       this.recordAssistantMessage([
-        { type: "tool_use", id: toolCallId, name: "fork", input: inputObj },
+        { type: "tool_use", id: toolCallId, name: GRAFT_TOOL_FORK, input: inputObj },
       ]);
     }
 
@@ -444,11 +450,11 @@ export class PiGraftBridge {
       .missingResults(this.rootTimeline, null)
       .filter((m) => m.use.id !== toolCallId);
     for (const sibling of missingSiblings) {
-      if (sibling.use.name === "stop") {
+      if (sibling.use.name === GRAFT_TOOL_STOP) {
         const stopInput = this._toolUseInputInRoot(sibling.use.id);
         const stopUse: ToolUseLike = {
           id: sibling.use.id,
-          name: "stop",
+          name: GRAFT_TOOL_STOP,
           input: stopInput ?? {},
         };
         const res = await this._executeStopCore(stopUse);
@@ -674,10 +680,10 @@ export class PiGraftBridge {
       params !== null && typeof params === "object" && !Array.isArray(params)
         ? (params as Record<string, unknown>)
         : {};
-    const use: ToolUseLike = { id: toolCallId, name: "stop", input: inputObj };
+    const use: ToolUseLike = { id: toolCallId, name: GRAFT_TOOL_STOP, input: inputObj };
     if (!this._recordedToolUseIds.has(toolCallId)) {
       this.recordAssistantMessage([
-        { type: "tool_use", id: toolCallId, name: "stop", input: inputObj },
+        { type: "tool_use", id: toolCallId, name: GRAFT_TOOL_STOP, input: inputObj },
       ]);
     }
     return await this._executeStopCore(use);
@@ -688,22 +694,22 @@ export class PiGraftBridge {
       params !== null && typeof params === "object" && !Array.isArray(params)
         ? (params as Record<string, unknown>)
         : {};
-    const use: ToolUseLike = { id: toolCallId, name: "search", input: inputObj };
+    const use: ToolUseLike = { id: toolCallId, name: GRAFT_TOOL_SEARCH, input: inputObj };
     if (!this._recordedToolUseIds.has(toolCallId)) {
       this.recordAssistantMessage([
-        { type: "tool_use", id: toolCallId, name: "search", input: inputObj },
+        { type: "tool_use", id: toolCallId, name: GRAFT_TOOL_SEARCH, input: inputObj },
       ]);
     }
 
     const started = Date.now();
     const query = typeof inputObj.query === "string" ? inputObj.query.trim().slice(0, 60) : "";
-    const summary = query ? `search "${query}"` : "search";
+    const summary = query ? `${GRAFT_TOOL_SEARCH} "${query}"` : GRAFT_TOOL_SEARCH;
     this.host.emitBranchEvent({
       type: "tool_activity",
       timeline: this.rootTimeline,
       branchName: null,
       kind: "original",
-      tool: "search",
+      tool: GRAFT_TOOL_SEARCH,
       summary,
       phase: "start",
     });
@@ -716,7 +722,7 @@ export class PiGraftBridge {
       timeline: this.rootTimeline,
       branchName: null,
       kind: "original",
-      tool: "search",
+      tool: GRAFT_TOOL_SEARCH,
       summary,
       phase: "end",
       isError,

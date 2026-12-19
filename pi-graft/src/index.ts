@@ -192,6 +192,11 @@ export {
 } from "./telemetry.js";
 export {
   CallToolResult,
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_MERGE,
+  GRAFT_TOOL_NAMES,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
   GraftTool,
   RESERVED,
   TOOL_NAME,

@@ -16,7 +16,11 @@
 
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { getMetrics, sanitizeAttributes } from "./telemetry.js";
-import type { ToolDefinition } from "./tools.js";
+import {
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_MERGE,
+  type ToolDefinition,
+} from "./tools.js";
 
 const FTS_SIMPLE = /^[A-Za-z0-9_]+$/;
 
@@ -1175,7 +1179,7 @@ export class Store {
           this.append(g.child, rid);
         }
         if (g.result !== undefined && g.result !== null) {
-          this.addTurn(g.child, "user", "tool_result", g.result, "fork", true);
+          this.addTurn(g.child, "user", "tool_result", g.result, GRAFT_TOOL_FORK, true);
         }
       }
       for (const [tx, sql, scratch] of audits) {
@@ -1231,8 +1235,15 @@ export class Store {
         this.addTurn(tl, "user", "tool_result", block, toolName);
       }
       if (implicit !== null) {
-        const written = this.addTurn(child, "assistant", "tool_use", implicit.use, "merge", true);
-        this.addTurn(child, "user", "tool_result", implicit.result, "merge", true);
+        const written = this.addTurn(
+          child,
+          "assistant",
+          "tool_use",
+          implicit.use,
+          GRAFT_TOOL_MERGE,
+          true,
+        );
+        this.addTurn(child, "user", "tool_result", implicit.result, GRAFT_TOOL_MERGE, true);
         if (merge === null) {
           merge = written;
         }
@@ -1244,7 +1255,7 @@ export class Store {
         for (const rid of [...rows, merge!]) {
           this.append(source, rid);
         }
-        rec = this.addTurn(source, "user", "tool_result", result, "merge", true);
+        rec = this.addTurn(source, "user", "tool_result", result, GRAFT_TOOL_MERGE, true);
       }
       if (trigger !== null) {
         this.append(source, trigger);
@@ -1258,7 +1269,7 @@ export class Store {
           .prepare(
             "SELECT row_id, kind, content FROM turns " +
               "WHERE owner_timeline=? AND harness=0 AND kind IN ('text', 'tool_result') " +
-              "AND (tool_name IS NULL OR tool_name != 'search') " +
+              "AND (tool_name IS NULL OR tool_name NOT IN ('search', 'graft_search')) " +
               "AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.row_id = turns.row_id)",
           )
           .all(child) as Array<{ row_id: number; kind: string; content: string }>;
@@ -1330,7 +1341,7 @@ export class Store {
       "WHERE turns_fts MATCH ? " +
       "  AND t.harness = 0 " +
       "  AND t.kind IN ('text', 'tool_result') " +
-      "  AND (t.tool_name IS NULL OR t.tool_name != 'search') " +
+      "  AND (t.tool_name IS NULL OR t.tool_name NOT IN ('search', 'graft_search')) " +
       "  AND NOT EXISTS(SELECT 1 FROM withdrawals w WHERE w.row_id = t.row_id)" +
       `${exclSql} ` +
       "ORDER BY rank, t.row_id DESC " +

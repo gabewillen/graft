@@ -7,8 +7,21 @@
 // MCP tool names: 1-128 characters of letters, digits, _ - . (the model APIs refuse anything else).
 export const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 
+// Canonical model-facing Graft tool names (Pi snake_case `graft_` prefix).
+export const GRAFT_TOOL_FORK = "graft_fork";
+export const GRAFT_TOOL_STOP = "graft_stop";
+export const GRAFT_TOOL_SEARCH = "graft_search";
+export const GRAFT_TOOL_MERGE = "graft_merge";
+
+export const GRAFT_TOOL_NAMES = [
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_STOP,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_MERGE,
+] as const;
+
 // Graft's own tools: a host tool may not take one of these names.
-export const RESERVED: ReadonlySet<string> = new Set(["fork", "merge", "stop", "search"]);
+export const RESERVED: ReadonlySet<string> = new Set<string>(GRAFT_TOOL_NAMES);
 
 export interface ToolDefinition {
   name: string;

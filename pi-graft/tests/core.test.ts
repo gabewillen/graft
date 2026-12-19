@@ -31,11 +31,20 @@ describe("tools", () => {
     expect(
       () =>
         new GraftTool({
-          name: "fork",
+          name: "graft_fork",
           inputSchema: { type: "object" },
           fn: () => "x",
         }),
     ).toThrow(/graft's own/);
+
+    // Bare third-party tool names (like "search" or "fork") are NOT reserved and never collide.
+    const thirdPartySearch = new GraftTool({
+      name: "search",
+      description: "Third-party bare search tool",
+      inputSchema: { type: "object" },
+      fn: () => "external",
+    });
+    expect(thirdPartySearch.name).toBe("search");
 
     expect(
       () =>

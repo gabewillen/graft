@@ -152,14 +152,14 @@ describe("GraftAgent end-to-end harness", () => {
       let branchStep = 0;
       const provider = new FakeProvider((_sys, msgs, tlTools) => {
         const names = toolNames(tlTools);
-        if (names.has("fork")) {
+        if (names.has("graft_fork")) {
           mainStep += 1;
           if (mainStep === 1) {
             return [
               {
                 type: "tool_use",
                 id: "fork-1",
-                name: "fork",
+                name: "graft_fork",
                 input: {
                   current: {
                     id: "reader",
@@ -210,13 +210,13 @@ describe("GraftAgent end-to-end harness", () => {
       let branchStep = 0;
       const provider = new FakeProvider((_sys, msgs, tlTools) => {
         const names = toolNames(tlTools);
-        if (names.has("fork")) {
+        if (names.has("graft_fork")) {
           mainCalls += 1;
           return [
             {
               type: "tool_use",
               id: "fork-nw",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 current: {
                   id: "direct",
@@ -262,7 +262,7 @@ describe("GraftAgent end-to-end harness", () => {
 
     const provider = new FakeProvider((sys, msgs, tlTools) => {
       const names = toolNames(tlTools);
-      if (names.has("fork")) {
+      if (names.has("graft_fork")) {
         mainStep += 1;
         if (mainStep === 1) {
           const rid = firstUserRowId(msgs);
@@ -270,7 +270,7 @@ describe("GraftAgent end-to-end harness", () => {
             {
               type: "tool_use",
               id: "fork-det",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 detached: [
                   { id: "job-a", skills: ["worker"], messages: [rid], reason: "run job A" },
@@ -344,7 +344,7 @@ describe("GraftAgent end-to-end harness", () => {
 
     const provider = new FakeProvider((sys, msgs, tlTools) => {
       const names = toolNames(tlTools);
-      if (names.has("fork")) {
+      if (names.has("graft_fork")) {
         mainStep += 1;
         const rid = firstUserRowId(msgs);
         if (mainStep === 1) {
@@ -352,7 +352,7 @@ describe("GraftAgent end-to-end harness", () => {
             {
               type: "tool_use",
               id: "fork-old",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 detached: [{ id: "old-job", skills: ["worker"], messages: [rid], reason: "slow old job" }],
               },
@@ -363,14 +363,14 @@ describe("GraftAgent end-to-end harness", () => {
           return [{ type: "text", text: "Old job running." }];
         }
         if (mainStep === 3) {
-          // On user follow-up: stop old-job, call search (should be NOT_RUN_BESIDE_BRANCH), AND fork replacement
+          // On user follow-up: stop old-job, call graft_search (should be NOT_RUN_BESIDE_BRANCH), AND fork replacement
           return [
-            { type: "tool_use", id: "stop-1", name: "stop", input: { ids: ["old-job"] } },
-            { type: "tool_use", id: "search-beside", name: "search", input: { query: "anything" } },
+            { type: "tool_use", id: "stop-1", name: "graft_stop", input: { ids: ["old-job"] } },
+            { type: "tool_use", id: "search-beside", name: "graft_search", input: { query: "anything" } },
             {
               type: "tool_use",
               id: "fork-new",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 current: {
                   id: "replacement",
@@ -418,7 +418,7 @@ describe("GraftAgent end-to-end harness", () => {
       // Verify search-beside was recorded with NOT_RUN_BESIDE_BRANCH and not_run: true
       const rootRows = store.view(agent.rootTimeline);
       const besideRow = rootRows.find(
-        (r) => r.kind === "tool_result" && r.tool_name === "search",
+        (r) => r.kind === "tool_result" && r.tool_name === "graft_search",
       );
       expect(besideRow).toBeDefined();
       const besideData = JSON.parse(besideRow!.content) as Record<string, unknown>;
@@ -427,7 +427,7 @@ describe("GraftAgent end-to-end harness", () => {
 
       // Verify stop result confirmed old-job was stopped
       const stopRow = rootRows.find(
-        (r) => r.kind === "tool_result" && r.tool_name === "stop",
+        (r) => r.kind === "tool_result" && r.tool_name === "graft_stop",
       );
       expect(stopRow).toBeDefined();
       const stopData = JSON.parse(stopRow!.content) as Record<string, unknown>;
@@ -448,14 +448,14 @@ describe("GraftAgent end-to-end harness", () => {
 
     const provider = new FakeProvider((_sys, msgs, tlTools) => {
       const names = toolNames(tlTools);
-      if (names.has("fork")) {
+      if (names.has("graft_fork")) {
         mainStep += 1;
         if (mainStep === 1) {
           return [
             {
               type: "tool_use",
               id: "fork-s1",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 current: {
                   id: "inspector",
@@ -469,11 +469,11 @@ describe("GraftAgent end-to-end harness", () => {
           ];
         }
         if (mainStep === 2) {
-          // Turn 2: call search for the token that only existed in the branch's tool_result (NOT in main's view)
+          // Turn 2: call graft_search for the token that only existed in the branch's tool_result (NOT in main's view)
           return [
-            { type: "tool_use", id: "srch-1", name: "search", input: { query: "SECRET_TOKEN_VAULT_8492" } },
+            { type: "tool_use", id: "srch-1", name: "graft_search", input: { query: "SECRET_TOKEN_VAULT_8492" } },
             // Also search for a phrase that IS already visible in main's view (should be excluded!)
-            { type: "tool_use", id: "srch-2", name: "search", input: { query: "VISIBLE_ONLY_MARKER_XYZ" } },
+            { type: "tool_use", id: "srch-2", name: "graft_search", input: { query: "VISIBLE_ONLY_MARKER_XYZ" } },
           ];
         }
         // Inspect the two tool results we received
@@ -520,14 +520,14 @@ describe("GraftAgent end-to-end harness", () => {
 
     const provider = new FakeProvider((_sys, msgs, tlTools) => {
       const names = toolNames(tlTools);
-      if (names.has("fork")) {
+      if (names.has("graft_fork")) {
         mainStep += 1;
         if (mainStep === 1) {
           return [
             {
               type: "tool_use",
               id: "fork-c",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 detached: [
                   {
@@ -712,7 +712,7 @@ describe("GraftAgent end-to-end harness", () => {
 
     const provider = new FakeProvider(async (_sys, msgs, offered): Promise<ContentBlock[]> => {
       const names = toolNames(offered);
-      if (names.has("fork")) {
+      if (names.has("graft_fork")) {
         if (lastMessageText(msgs).includes("alpha merged")) {
           return [];
         }
@@ -720,7 +720,7 @@ describe("GraftAgent end-to-end harness", () => {
           {
             type: "tool_use",
             id: "f-auto-search",
-            name: "fork",
+            name: "graft_fork",
             input: {
               current: {
                 id: "alpha",
@@ -734,7 +734,7 @@ describe("GraftAgent end-to-end harness", () => {
         ];
       }
       branchToolNames = names;
-      return [{ type: "text", text: "Branch saw search automatically." }];
+      return [{ type: "text", text: "Branch saw graft_search automatically." }];
     });
 
     const agent = new GraftAgent(store, provider, {
@@ -749,7 +749,7 @@ describe("GraftAgent end-to-end harness", () => {
       const resp = await agent.send(userMessage("check notes"));
       expect(resp.task.status.state).toBe(a2a.COMPLETED);
       expect(branchToolNames).not.toBeNull();
-      expect(branchToolNames!.has("search")).toBe(true);
+      expect(branchToolNames!.has("graft_search")).toBe(true);
       expect(branchToolNames!.has("read_note")).toBe(true);
     } finally {
       await agent.close();

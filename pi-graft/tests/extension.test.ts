@@ -212,7 +212,7 @@ function makeAssistantMsg(
 function makePromptOptions(cwd: string, sections: Record<string, string> = {}) {
   return {
     cwd,
-    selectedTools: ["read", "bash", "edit", "write", "fork", "stop", "search"],
+    selectedTools: ["read", "bash", "edit", "write", "graft_fork", "graft_stop", "graft_search"],
     hiddenTools: [],
     toolSnippets: {},
     toolGuidelines: {},
@@ -343,7 +343,7 @@ describe("PiModelProvider stream & context translation", () => {
     // Assistant-first neutral view (e.g. reason-only branch seed) prepends wire-only "." user turn
     const assistantFirstCtx = toPiContext(
       "sys",
-      [{ role: "assistant", content: [{ type: "tool_use", id: "f1", name: "fork", input: {} }] }],
+      [{ role: "assistant", content: [{ type: "tool_use", id: "f1", name: "graft_fork", input: {} }] }],
       [],
       model,
     );
@@ -698,7 +698,11 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(harness.handlers.get("input")).toBeUndefined();
 
     // Real Pi tools, flags, commands registered
-    expect([...harness.registeredTools.keys()].sort()).toEqual(["fork", "search", "stop"]);
+    expect([...harness.registeredTools.keys()].sort()).toEqual([
+      "graft_fork",
+      "graft_search",
+      "graft_stop",
+    ]);
     expect([...harness.flags.keys()].sort()).toEqual([
       "graft-db",
       "graft-min-branch-skills",
@@ -732,7 +736,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
 
     // Injects sections.graft without modifying Pi's base prompt
     expect(promptOpts.sections.graft).toContain("## fork");
-    expect(promptOpts.sections.graft).toContain("search(query, limit?, scope?)");
+    expect(promptOpts.sections.graft).toContain("graft_search(query, limit?, scope?)");
 
     // `context` returns [#1]-tagged SQLite view
     const ctxRes1 = (await harness.emit("context", {
@@ -742,14 +746,14 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(ctxRes1.messages).toHaveLength(1);
     expect(messageText(ctxRes1.messages![0])).toBe("[#1] Check repo status");
 
-    // Main emits assistant toolCall -> fork(current={...})
+    // Main emits assistant toolCall -> graft_fork(current={...})
     const forkCallMsg = makeAssistantMsg(
       harness.model,
       [
         {
           type: "toolCall",
           id: "tc-fork-1",
-          name: "fork",
+          name: "graft_fork",
           arguments: {
             current: {
               id: "status-check",
@@ -764,8 +768,8 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     );
     await harness.emit("message_end", { type: "message_end", message: forkCallMsg });
 
-    // Execute registered `fork` tool
-    const forkTool = harness.registeredTools.get("fork")!;
+    // Execute registered `graft_fork` tool
+    const forkTool = harness.registeredTools.get("graft_fork")!;
     const forkPromise = forkTool.execute(
       "tc-fork-1",
       {
@@ -818,6 +822,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       harness.ctx.ui.theme,
       {} as any,
     );
+    expect(callComp.render(80)[0]).toContain("graft_fork");
     expect(callComp.render(80)[0]).toContain("status-check");
     const resComp = forkTool.renderResult!(
       forkResult,
@@ -926,7 +931,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
         {
           type: "toolCall",
           id: "tc-goal-fork",
-          name: "fork",
+          name: "graft_fork",
           arguments: {
             current: { id: "goal-work", skills: [], messages: [1], reason: "do goal step", wake: false },
           },
@@ -935,7 +940,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       { stopReason: "toolUse" },
     );
     await harness.emit("message_end", { type: "message_end", message: forkCallMsg });
-    const forkRes = await harness.registeredTools.get("fork")!.execute(
+    const forkRes = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-goal-fork",
       { current: { id: "goal-work", skills: [], messages: [1], reason: "do goal step", wake: false } },
       undefined,
@@ -993,8 +998,8 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
       expect(toolNames.has("web_search")).toBe(true);
       expect(toolNames.has("mcp__docs__lookup")).toBe(true);
-      expect(toolNames.has("search")).toBe(true);
-      expect(toolNames.has("fork")).toBe(false);
+      expect(toolNames.has("graft_search")).toBe(true);
+      expect(toolNames.has("graft_fork")).toBe(false);
 
       if (step === 1) {
         const call = isCurrent
@@ -1036,12 +1041,12 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-ext-tools", name: "fork", arguments: forkArgs }],
+        [{ type: "toolCall", id: "tc-ext-tools", name: "graft_fork", arguments: forkArgs }],
         { stopReason: "toolUse" },
       ),
     });
 
-    const forkRes = await harness.registeredTools.get("fork")!.execute(
+    const forkRes = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-ext-tools",
       forkArgs,
       undefined,
@@ -1051,9 +1056,9 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
         webSearchTool,
         mcpLookupTool,
         // Own tools in ctx.tools must be filtered out from branch baseTools
-        makeMockAgentTool("fork"),
-        makeMockAgentTool("stop"),
-        makeMockAgentTool("search"),
+        makeMockAgentTool("graft_fork"),
+        makeMockAgentTool("graft_stop"),
+        makeMockAgentTool("graft_search"),
       ]),
     );
     expect(forkRes.isError).toBe(false);
@@ -1074,7 +1079,89 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
-  it("automatically grants `search` to forked branches even with skills: [] so branches recall dropped tool outputs without sqlite3", async () => {
+  it("does not strip or collide with a third-party AgentTool literally named `search` alongside `graft_search`", async () => {
+    const cwd = makeTempDir();
+    const externalInvocations: string[] = [];
+    const bareThirdPartySearch = makeMockAgentTool("search", (args) => {
+      externalInvocations.push(`third_party_search:${String(args.query ?? "")}`);
+      return `EXT_SEARCH_RESULT:${String(args.query ?? "")}`;
+    });
+
+    let branchStep = 0;
+    let sawToolNames: Set<string> = new Set();
+    let lastBranchResultText = "";
+
+    const harness = createMockHarness(cwd, (model, ctx) => {
+      branchStep += 1;
+      sawToolNames = new Set((ctx.tools ?? []).map((t) => t.name));
+      if (branchStep === 1) {
+        const msg = makeAssistantMsg(
+          model,
+          [
+            {
+              type: "toolCall",
+              id: "tp-search-1",
+              name: "search",
+              arguments: { query: "quarterly-roadmap" },
+            },
+          ],
+          { stopReason: "toolUse" },
+        );
+        return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
+      }
+      const lastToolRes = [...ctx.messages].reverse().find((m) => m.role === "toolResult");
+      lastBranchResultText = messageText(lastToolRes);
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Used third-party search cleanly." }]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Run third-party bare search tool",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+
+    const forkArgs = {
+      current: { id: "bare-search-check", skills: [], messages: [1], reason: "call bare search" },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-bare-search", name: "graft_fork", arguments: forkArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+
+    const res = await harness.registeredTools.get("graft_fork")!.execute(
+      "tc-bare-search",
+      forkArgs,
+      undefined,
+      undefined,
+      harness.makeToolCtx([
+        makeMockAgentTool("read"),
+        bareThirdPartySearch,
+        makeMockAgentTool("graft_fork"),
+        makeMockAgentTool("graft_stop"),
+        makeMockAgentTool("graft_search"),
+      ]),
+    );
+    expect(res.isError).toBe(false);
+    expect(sawToolNames.has("search")).toBe(true);
+    expect(sawToolNames.has("graft_search")).toBe(true);
+    expect(sawToolNames.has("graft_merge")).toBe(true);
+    expect(sawToolNames.has("graft_fork")).toBe(false);
+    expect(externalInvocations).toEqual(["third_party_search:quarterly-roadmap"]);
+    expect(lastBranchResultText).toBe("EXT_SEARCH_RESULT:quarterly-roadmap");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("automatically grants `graft_search` to forked branches even with skills: [] so branches recall dropped tool outputs without sqlite3", async () => {
     const cwd = makeTempDir();
     let branch1Step = 0;
     let branch2Step = 0;
@@ -1096,15 +1183,22 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
         return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
       }
 
-      // Branch 2: forked with skills: [] — MUST have `search` automatically!
+      // Branch 2: forked with skills: [] — MUST have `graft_search` automatically!
       branch2Step += 1;
       const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-      expect(toolNames.has("search")).toBe(true);
+      expect(toolNames.has("graft_search")).toBe(true);
 
       if (branch2Step === 1) {
         const msg = makeAssistantMsg(
           model,
-          [{ type: "toolCall", id: "b2-search", name: "search", arguments: { query: "SECRET_BUILD_HASH_99142" } }],
+          [
+            {
+              type: "toolCall",
+              id: "b2-search",
+              name: "graft_search",
+              arguments: { query: "SECRET_BUILD_HASH_99142" },
+            },
+          ],
           { stopReason: "toolUse" },
         );
         return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
@@ -1133,11 +1227,11 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-f1", name: "fork", arguments: fork1Args }],
+        [{ type: "toolCall", id: "tc-f1", name: "graft_fork", arguments: fork1Args }],
         { stopReason: "toolUse" },
       ),
     });
-    await harness.registeredTools.get("fork")!.execute(
+    await harness.registeredTools.get("graft_fork")!.execute(
       "tc-f1",
       fork1Args,
       undefined,
@@ -1147,7 +1241,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       ]),
     );
 
-    // Branch 2 is forked with skills: [] (NOT listing "search") and recalls SECRET_BUILD_HASH_99142 via search()
+    // Branch 2 is forked with skills: [] (NOT listing "search") and recalls SECRET_BUILD_HASH_99142 via graft_search()
     const fork2Args = {
       current: { id: "recall-hash", skills: [], messages: [1], reason: "find the build hash" },
     };
@@ -1155,11 +1249,11 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-f2", name: "fork", arguments: fork2Args }],
+        [{ type: "toolCall", id: "tc-f2", name: "graft_fork", arguments: fork2Args }],
         { stopReason: "toolUse" },
       ),
     });
-    const res2 = await harness.registeredTools.get("fork")!.execute(
+    const res2 = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-f2",
       fork2Args,
       undefined,
@@ -1233,11 +1327,11 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-lone", name: "fork", arguments: loneArgs }],
+        [{ type: "toolCall", id: "tc-lone", name: "graft_fork", arguments: loneArgs }],
         { stopReason: "toolUse" },
       ),
     });
-    const loneRes = await harness.registeredTools.get("fork")!.execute(
+    const loneRes = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-lone",
       loneArgs,
       undefined,
@@ -1258,11 +1352,11 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-det", name: "fork", arguments: detArgs }],
+        [{ type: "toolCall", id: "tc-det", name: "graft_fork", arguments: detArgs }],
         { stopReason: "toolUse" },
       ),
     });
-    const detRes = await harness.registeredTools.get("fork")!.execute(
+    const detRes = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-det",
       detArgs,
       undefined,
@@ -1316,16 +1410,16 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(serialized).toContain("det-one merged.");
     expect(serialized).not.toContain("Detached branch det-one merged");
 
-    // Stop det-two via the registered `stop` tool
+    // Stop det-two via the registered `graft_stop` tool
     await harness.emit("message_end", {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-stop-2", name: "stop", arguments: { ids: ["det-two"] } }],
+        [{ type: "toolCall", id: "tc-stop-2", name: "graft_stop", arguments: { ids: ["det-two"] } }],
         { stopReason: "toolUse" },
       ),
     });
-    const stopRes = await harness.registeredTools.get("stop")!.execute(
+    const stopRes = await harness.registeredTools.get("graft_stop")!.execute(
       "tc-stop-2",
       { ids: ["det-two"] },
       undefined,
@@ -1358,14 +1452,14 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       systemPromptOptions: makePromptOptions(cwd),
     });
 
-    // Assistant emits [fork, read] in the same message
+    // Assistant emits [graft_fork, read] in the same message
     const mixedMsg = makeAssistantMsg(
       harness.model,
       [
         {
           type: "toolCall",
           id: "tc-fork-mixed",
-          name: "fork",
+          name: "graft_fork",
           arguments: { current: { id: "clean-b", skills: [], messages: [1], reason: "work" } },
         },
         {
@@ -1386,19 +1480,19 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       toolName: "read",
       input: { path: "README.md" },
     })) as ToolCallEventResult;
-    expect(blockDecision).toEqual({ block: true, reason: "not executed: call fork on its own" });
+    expect(blockDecision).toEqual({ block: true, reason: "not executed: call graft_fork on its own" });
 
-    // `stop` beside `fork` is NOT blocked
+    // `graft_stop` beside `graft_fork` is NOT blocked
     const stopAllowed = await harness.emit("tool_call", {
       type: "tool_call",
       toolCallId: "tc-stop-sibling",
-      toolName: "stop",
+      toolName: "graft_stop",
       input: { ids: ["x"] },
     });
     expect(stopAllowed).toBeUndefined();
 
-    // Executing `fork` BEFORE `read`'s toolResult arrives still validates and commits cleanly!
-    const forkRes = await harness.registeredTools.get("fork")!.execute(
+    // Executing `graft_fork` BEFORE `read`'s toolResult arrives still validates and commits cleanly!
+    const forkRes = await harness.registeredTools.get("graft_fork")!.execute(
       "tc-fork-mixed",
       { current: { id: "clean-b", skills: [], messages: [1], reason: "work" } },
       undefined,
@@ -1415,7 +1509,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
         role: "toolResult",
         toolCallId: "tc-read-sibling",
         toolName: "read",
-        content: [{ type: "text", text: "not executed: call fork on its own" }],
+        content: [{ type: "text", text: "not executed: call graft_fork on its own" }],
         isError: true,
         timestamp: Date.now(),
       },
@@ -1485,13 +1579,13 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       type: "message_end",
       message: makeAssistantMsg(
         harness.model,
-        [{ type: "toolCall", id: "tc-cancel-cur", name: "fork", arguments: forkArgs }],
+        [{ type: "toolCall", id: "tc-cancel-cur", name: "graft_fork", arguments: forkArgs }],
         { stopReason: "toolUse" },
       ),
     });
 
     const ac = new AbortController();
-    const forkPromise = harness.registeredTools.get("fork")!.execute(
+    const forkPromise = harness.registeredTools.get("graft_fork")!.execute(
       "tc-cancel-cur",
       forkArgs,
       ac.signal,
@@ -1577,7 +1671,7 @@ Use \`orca worktree ls\`.
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
 
     expect(harness.getActiveTools()).toEqual(
-      expect.arrayContaining(["read", "bash", "fork", "stop", "search"]),
+      expect.arrayContaining(["read", "bash", "graft_fork", "graft_stop", "graft_search"]),
     );
 
     // Compaction cancelled while enabled
@@ -1602,11 +1696,11 @@ Use \`orca worktree ls\`.
     ).toBeUndefined();
     expect(await harness.emit("session_before_compact", { type: "session_before_compact" })).toBeUndefined();
 
-    // /graft on restores fork, stop, search
+    // /graft on restores graft_fork, graft_stop, graft_search
     await harness.commands.get("graft")!.handler("on", harness.ctx);
     expect(harness.statuses.get("graft")).toBe("graft: idle");
     expect(harness.getActiveTools()).toEqual(
-      expect.arrayContaining(["read", "bash", "fork", "stop", "search"]),
+      expect.arrayContaining(["read", "bash", "graft_fork", "graft_stop", "graft_search"]),
     );
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });

@@ -216,6 +216,7 @@ Run manual steps only when explicitly invoked.
     expect(parseSkillInvocation("/graft status")).toBeNull();
     const autoPrompt = formatSkillInvocationPrompt(alpha, "inspect repo");
     expect(autoPrompt).toContain("`alpha-skill`");
+    expect(autoPrompt).toContain("graft_fork");
     expect(autoPrompt).toContain("inspect repo");
 
     const manualPrompt = formatSkillInvocationPrompt(
@@ -511,7 +512,7 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
 
       const provider = new FakeProvider((system, messages, tools) => {
         const names = tools.map((t) => t.name);
-        if (names.includes("fork")) {
+        if (names.includes("graft_fork")) {
           mainCalls += 1;
           mainObserved.push({ system, tools: names });
           if (mainCalls === 1) {
@@ -531,7 +532,7 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
               {
                 type: "tool_use",
                 id: "fork-legacy",
-                name: "fork",
+                name: "graft_fork",
                 input: {
                   current: {
                     id: "bad-legacy",
@@ -556,7 +557,7 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
               {
                 type: "tool_use",
                 id: "fork-real",
-                name: "fork",
+                name: "graft_fork",
                 input: {
                   current: {
                     id: "pi-skill-branch",
@@ -615,7 +616,15 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
         expect(mainObserved[0].system).toContain("- my-pi-skill:");
         expect(mainObserved[0].system).not.toContain("legacy-referenced");
         expect(mainObserved[0].tools).toEqual(
-          expect.arrayContaining(["read", "grep", "bash", "edit", "fork", "stop", "search"]),
+          expect.arrayContaining([
+            "read",
+            "grep",
+            "bash",
+            "edit",
+            "graft_fork",
+            "graft_stop",
+            "graft_search",
+          ]),
         );
 
         // Branches (1 current with my-pi-skill + 2 plain detached with empty/omitted skills) ALL received Pi's exact prompt + active Pi tools!
@@ -629,7 +638,7 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
           "Always check references/checklist.md before reporting.",
         );
         expect(skillBranch!.tools).toEqual(
-          expect.arrayContaining(["read", "grep", "bash", "edit", "merge"]),
+          expect.arrayContaining(["read", "grep", "bash", "edit", "graft_merge"]),
         );
 
         const plainBranches = branchObserved.filter((b) => !b.system.includes("## my-pi-skill"));
@@ -637,7 +646,7 @@ describe("Pi co-existence: baseTools, empty skills, Pi SKILL.md branches, and le
         for (const pb of plainBranches) {
           expect(pb.system.startsWith(piExactSystemPrompt)).toBe(true);
           expect(pb.tools).toEqual(
-            expect.arrayContaining(["read", "grep", "bash", "edit", "merge"]),
+            expect.arrayContaining(["read", "grep", "bash", "edit", "graft_merge"]),
           );
         }
 

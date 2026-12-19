@@ -134,7 +134,7 @@ describe("Store & SQLite schema", () => {
     const implicitUse = c1View[c1View.length - 2];
     expect([implicitUse.kind, implicitUse.tool_name, implicitUse.harness]).toEqual([
       "tool_use",
-      "merge",
+      "graft_merge",
       1,
     ]);
     expect(oIds[oIds.length - 2]).toBe(implicitUse.row_id);
@@ -153,7 +153,7 @@ describe("Store & SQLite schema", () => {
       { child: "c1", seed: [rid], skills: ["website", "merge"], focus: true },
     ]);
     expect(new Set(store.toolsFor("c1").map((t) => t.name))).toEqual(
-      new Set(["site_write", "site_read", "merge"]),
+      new Set(["site_write", "site_read", "graft_merge"]),
     );
     expect(store.toolsFor("o").map((t) => t.name)).not.toContain("site_write");
   });
@@ -249,7 +249,7 @@ describe("Store & SQLite schema", () => {
       { tool_use_id: "u1", content: "RAW LOG DUMP code=ERR-8492 dep=upstream-auth-v3" },
       "site_write",
     );
-    // search tool_result on branch must never be indexed
+    // Both legacy `search` and new `graft_search` tool_results on a branch must never be indexed
     store.addTurn("c1", "assistant", "tool_use", { id: "s1", input: { query: "x" } }, "search");
     store.addTurn(
       "c1",
@@ -257,6 +257,14 @@ describe("Store & SQLite schema", () => {
       "tool_result",
       { tool_use_id: "s1", content: "ECHOED-SEARCH-RESULT-999" },
       "search",
+    );
+    store.addTurn("c1", "assistant", "tool_use", { id: "s2", input: { query: "y" } }, "graft_search");
+    store.addTurn(
+      "c1",
+      "user",
+      "tool_result",
+      { tool_use_id: "s2", content: "ECHOED-GRAFT-SEARCH-RESULT-998" },
+      "graft_search",
     );
     // not_run tool_result must never be indexed
     store.addTurn(
@@ -299,6 +307,7 @@ describe("Store & SQLite schema", () => {
 
     // Search echoes and not_run outputs were NOT indexed
     expect(store.search("ECHOED-SEARCH-RESULT-999")).toEqual([]);
+    expect(store.search("ECHOED-GRAFT-SEARCH-RESULT-998")).toEqual([]);
     expect(store.search("SKIPPED-NOT-RUN-888")).toEqual([]);
 
     // Punctuation / unbalanced quotes never crash FTS5

@@ -535,7 +535,7 @@ export function formatSkillInvocationPrompt(record: PiSkillRecord, args: string)
     const taskPart = args ? `\n\nRequest: ${args}` : "";
     return (
       `Use the \`${record.name}\` skill from your skill catalog to handle this request ` +
-      `(fork with \`skills: ["${record.name}"]\`).${taskPart}`
+      `(call \`graft_fork\` with \`skills: ["${record.name}"]\`).${taskPart}`
     );
   }
   const skillBlock =

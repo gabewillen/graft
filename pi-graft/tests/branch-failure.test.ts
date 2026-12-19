@@ -29,7 +29,7 @@ function firstUserRow(messages: readonly NeutralMessage[]): number {
   return 1;
 }
 
-const isMain = (tools: readonly ToolDefinition[]) => tools.some((t) => t.name === "fork");
+const isMain = (tools: readonly ToolDefinition[]) => tools.some((t) => t.name === "graft_fork");
 
 const skills: Skill[] = [
   { name: "notes", description: "Read notes", instructions: "Use read_note(key).", tools: ["read_note"] },
@@ -47,7 +47,7 @@ const forkReader = (msgs: readonly NeutralMessage[]) => [
   {
     type: "tool_use" as const,
     id: "fork-1",
-    name: "fork",
+    name: "graft_fork",
     input: {
       current: { id: "reader", skills: ["notes"], messages: [firstUserRow(msgs)], reason: "read notes", wake: true },
     },
@@ -126,7 +126,7 @@ describe("step limits: none on main and current, optional per detached branch", 
             {
               type: "tool_use",
               id: "fork-d",
-              name: "fork",
+              name: "graft_fork",
               input: {
                 detached: [
                   { id: "probe", skills: ["notes"], messages: [firstUserRow(msgs)], reason: "probe", steps: 2 },

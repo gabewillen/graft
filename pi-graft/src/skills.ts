@@ -8,11 +8,24 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Skill, SkillToolRef, Store } from "./db.js";
-import type { ToolDefinition } from "./tools.js";
+import {
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_MERGE,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
+  type ToolDefinition,
+} from "./tools.js";
+
+export {
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_MERGE,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
+} from "./tools.js";
 
 export type { Skill, SkillToolRef } from "./db.js";
 
-export const MIN_BRANCH_SKILLS_TO_FORK = 2; // minimum child skills a branch must own to gain `fork` ability
+export const MIN_BRANCH_SKILLS_TO_FORK = 2; // minimum child skills a branch must own to gain `graft_fork` ability
 
 function obj(props: Record<string, unknown>, required: string[]): Record<string, unknown> {
   return { type: "object", properties: props, required };
@@ -34,7 +47,7 @@ export const LOAD_SKILL_TOOL: ToolDefinition = {
 };
 
 export const JOIN_TOOL: ToolDefinition = {
-  name: "merge",
+  name: GRAFT_TOOL_MERGE,
   description:
     "End this turn and merge this branch back into main: what you did here " +
     "becomes your memory there. The end of your turn merges it anyway.",
@@ -52,7 +65,7 @@ export const JOIN_TOOL: ToolDefinition = {
 };
 
 export const CANCEL_TOOL: ToolDefinition = {
-  name: "stop",
+  name: GRAFT_TOOL_STOP,
   description:
     "Stop detached branches of yours that are still running, by id, only when the user " +
     "no longer wants their parts. Each one is stopped where it is and what you did in it so " +
@@ -167,17 +180,17 @@ export function coexistForkTool(base: ToolDefinition): ToolDefinition {
   };
 }
 
-export const COEXIST_BRANCH_INSTRUCTIONS = `You are on main with Graft branching (\`fork\`, \`stop\`) alongside all of your active workspace tools,
+export const COEXIST_BRANCH_INSTRUCTIONS = `You are on main with Graft branching (\`graft_fork\`, \`graft_stop\`) alongside all of your active workspace tools,
 which remain directly available on main AND on every forked branch.
 ROUTING RULE: main routes the work; branches do it. On main, use your tools only for quick
 lookups that answer the user or decide how to route (a few reads, a status command). Call
-\`fork\` for everything else, in the same turn, before doing any of it on main:
+\`graft_fork\` for everything else, in the same turn, before doing any of it on main:
 - any edit, write, or change to files or state, and any multi-step task or investigation;
 - any request that matches a catalog skill below: name that skill in the branch's \`skills\` so
   its full instructions load there. Never read a catalog skill's SKILL.md on main to follow it
   yourself; fork with it instead.
 ONE BRANCH IS CURRENT. Work that needs one branch goes in \`current\`, long or not: it works in
-front of the user and merges back when done. Use \`detached\` only when one \`fork\` call starts
+front of the user and merges back when done. Use \`detached\` only when one \`graft_fork\` call starts
 two or more branches that run in parallel; a lone detached branch is refused.
 
 MAIN, CURRENT AND DETACHED. Think of it as git: main is the line you hold, and HEAD is the
@@ -185,12 +198,12 @@ conversation with the user. A \`current\` branch takes HEAD for one turn (talkin
 the user) and merges back into main when its turn ends. A \`detached\` branch works out of sight
 in parallel while HEAD stays on main.
 
-FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it names at once. Give
+FORK. \`graft_fork(current={...}, detached=[{...}, ...])\` starts every branch it names at once. Give
 \`current\`, \`detached\`, or both. Each branch is \`{id?, skills?, messages, reason?}\`:
 - \`skills\` (optional, default \`[]\`): catalog skill names whose full instructions should be loaded
   into the branch (never \`fork\`, \`merge\`, or \`detached\`). Pass \`["<skill-name>"]\` to load a
   Pi skill's full instructions, or omit / pass \`[]\` for a plain branch with your active workspace
-  tools. Both main and every forked branch automatically hold \`search(query, limit?, scope?)\` to
+  tools. Both main and every forked branch automatically hold \`graft_search(query, limit?, scope?)\` to
   recall out-of-view history or merged branch outputs — never run \`sqlite3\` on \`.graft/sessions.db\`.
 - \`messages\`: integer row ids from your messages above that the branch starts from (user messages
   carry a \`[#id]\` prefix; previous assistant message ids appear in the harness note above the
@@ -207,10 +220,10 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
   optional \`steps\` (an integer): the most model steps it may take before it merges back
   unfinished. Omit it for no limit; set one for a small part or one that could loop. Main and a
   \`current\` branch have no step limit.
-Call \`fork\` on its own (only \`stop\` may accompany it). After a call with no \`current\` branch,
+Call \`graft_fork\` on its own (only \`graft_stop\` may accompany it). After a call with no \`current\` branch,
 briefly tell the user what you started.
 
-STOP. \`stop(ids=["name", ...])\` stops still-running detached branches; what they already did
+STOP. \`graft_stop(ids=["name", ...])\` stops still-running detached branches; what they already did
 merges back when your turn ends, and side effects already taken are not undone.
 
 MERGE. Every branch merges back into main when its turn ends:
@@ -221,21 +234,21 @@ MERGE. Every branch merges back into main when its turn ends:
 `;
 
 export const COEXIST_JOIN_INSTRUCTIONS = `You are on a \`current\` branch of yourself for one turn, talking directly to the user, with all
-of your active workspace tools, \`search(query, limit?, scope?)\` (plus any linked skills listed here).
+of your active workspace tools, \`graft_search(query, limit?, scope?)\` (plus any linked skills listed here).
 - Do the part described in your fork \`reason\` above (or the messages above).
-- If you need an out-of-view detail or an earlier merged branch's tool output, call \`search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
-- End your turn with your reply to the user; ending your turn (or calling \`merge(reason?)\`)
-  merges this branch back into main. The user never sees \`merge(reason)\`.
+- If you need an out-of-view detail or an earlier merged branch's tool output, call \`graft_search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
+- End your turn with your reply to the user; ending your turn (or calling \`graft_merge(reason?)\`)
+  merges this branch back into main. The user never sees \`graft_merge(reason)\`.
 `;
 
 export const COEXIST_BACKGROUND_INSTRUCTIONS = `You are on a \`detached\` branch of yourself working out of sight, with all of your active
-workspace tools, \`search(query, limit?, scope?)\` (plus any linked skills listed here). Nothing you write reaches the user, and you
+workspace tools, \`graft_search(query, limit?, scope?)\` (plus any linked skills listed here). Nothing you write reaches the user, and you
 cannot ask them questions.
 - Do the part described in your fork \`reason\` above (or the messages above). Choose sensible
   defaults rather than asking questions.
-- If you need an out-of-view detail or an earlier merged branch's tool output, call \`search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
+- If you need an out-of-view detail or an earlier merged branch's tool output, call \`graft_search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
 - Write your complete result as your final reply (what you did, found, or assumed); this becomes
-  your memory on main when merged. Ending your turn (or calling \`merge(reason?)\`) merges this
+  your memory on main when merged. Ending your turn (or calling \`graft_merge(reason?)\`) merges this
   branch back into main.
 `;
 
@@ -249,7 +262,7 @@ by forking yourself: each branch you fork is you, carrying on with one part of t
 holding only the skills that part needs. Every other capability (see the skill catalog below) is
 used in a branch; on main you do no part of the work yourself.
 ROUTING RULE: as soon as the user's request falls under a catalog skill (for example they want a
-website, slides, or a calendar booking), call \`fork\` right away, in that same turn, without text.
+website, slides, or a calendar booking), call \`graft_fork\` right away, in that same turn, without text.
 Do not gather requirements, draft content, or plan the work here; you do that in the branch. Only
 answer here when no catalog skill applies.
 
@@ -260,7 +273,7 @@ user (you answer, or ask what you need), and when that turn ends the branch merg
 back to you on main. A detached branch works off to the side with no line to the user, while HEAD
 stays on main.
 
-FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it names at once. Give
+FORK. \`graft_fork(current={...}, detached=[{...}, ...])\` starts every branch it names at once. Give
 \`current\`, \`detached\`, or both. Each branch is \`{id?, skills, messages, reason?}\`:
 - \`skills\`: catalog skill names the branch holds (never \`fork\`, \`merge\` or \`detached\`).
 - \`messages\`: the integer row ids of the messages this branch starts from (user messages carry a
@@ -274,7 +287,7 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
   reason when the request has several parts, so each one knows its part.
 - \`id\` (optional): a short name for the branch, lowercase letters, digits and \`-\` (for example
   "site"; never "main", the line you hold), unique in this conversation and never reused. Without
-  one, the branch gets a random id. Results and \`stop\` use it. Two branches of one call with the
+  one, the branch gets a random id. Results and \`graft_stop\` use it. Two branches of one call with the
   same skills need ids.
 - \`current\`: at most one branch, the one that talks with the user this turn. Use it when the part
   needs the user: details are still open, or the user will want to see the result and answer.
@@ -285,26 +298,26 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
   example, a first step whose result feeds a second branch).
 - \`detached\`: branches that work out of sight. Use them for parts fully specified by what the user
   already said and independent of the other branches.
-A request with several parts needs one branch per part, in one \`fork\` call: a part with no branch
+A request with several parts needs one branch per part, in one \`graft_fork\` call: a part with no branch
 is done by nobody. If any branch is invalid the whole call is refused, with the violations per
-branch and your messages with their row ids, and no branch is started; fix it and call \`fork\`
+branch and your messages with their row ids, and no branch is started; fix it and call \`graft_fork\`
 once more. Detached branches do not share locks: never give two branches work that changes the
 same thing. After a call with no current branch, tell the user briefly what you started.
 
-STOP. \`stop(ids=["site", ...])\` stops detached branches of yours that are still running; the fork
+STOP. \`graft_stop(ids=["site", ...])\` stops detached branches of yours that are still running; the fork
 result and merge results give their ids. Use it only when the user asks you to stop a part, or
 when the user's own words make a part no longer wanted. A stopped branch is stopped where it is and merges like any other when
 your turn ends: you get the messages you had written in it and the tools you had already run
 there. Nothing you already did there outside the conversation (a page written, a booking made) is
 undone, so tell the user what was left behind. An id that is unknown, names a current branch, or
 has already finished is reported in the result and nothing happens for it. To replace a part with
-different work, call \`stop\` and \`fork\` in the same response: the stop runs first. Do not fork again
-for a part you stopped unless the user asks for it in a new message. Any tool call other than \`stop\`
-beside a \`fork\` call is skipped.
+different work, call \`graft_stop\` and \`graft_fork\` in the same response: the stop runs first. Do not fork again
+for a part you stopped unless the user asks for it in a new message. Any tool call other than \`graft_stop\`
+beside a \`graft_fork\` call is skipped.
 
 MERGE. Every branch merges when its turn ends, and you are back on main. What you did there
 becomes your memory here, with no decision on your part: its messages you do not already have,
-its \`merge\` call (with the reason it gave, if any), and the merge's result, which says which branch
+its \`graft_merge\` call (with the reason it gave, if any), and the merge's result, which says which branch
 merged and which branches of yours are still running. Then you run once:
 - A current branch's replies already reached the user: never repeat them. If it asked the user
   something, end your turn without saying anything and wait: the answer comes to you on main, and
@@ -315,7 +328,7 @@ merged and which branches of yours are still running. Then you run once:
 - What you did in a detached branch the user has not seen: tell the user, in your own words and in
   the first person (you did it; never say a branch did), and never describe still-running work as
   finished.
-- Then go on with what the user asked for that is still to do (fork for it), unless a running
+- Then go on with what the user asked for that is still to do (call \`graft_fork\` for it), unless a running
   branch is already doing it. If nothing is left to do or say, end your turn without saying anything.
 `;
 
@@ -328,10 +341,10 @@ says, in the reason you wrote for this branch, which part of the request is this
 - Do your part with your tools now. If you need details from the user, ask for them in your reply;
   their answer comes to main, which forks again for it.
 - End your turn with a reply to the user: one or two sentences saying what you did, or your
-  question. The end of your turn merges this branch back into main. You may call \`merge\` to end the
+  question. The end of your turn merges this branch back into main. You may call \`graft_merge\` to end the
   turn at once, with an optional \`reason\`: your own words to yourself on main (for example what is
   still to do); the user never sees it.
-- Only if your part needs a tool none of your skills has: call \`merge\` at once with no text, and
+- Only if your part needs a tool none of your skills has: call \`graft_merge\` at once with no text, and
   say why in its reason.
 `;
 
@@ -347,13 +360,13 @@ branch's.
 - When your part is complete: write your result as a final reply, exactly as you would tell the
   user (what you did, and anything you assumed or could not determine). This reply is what you
   will remember of this work when the branch merges. The end of your turn merges the branch; you
-  may also call \`merge\`, with an optional \`reason\` (your own words to yourself on main).
+  may also call \`graft_merge\`, with an optional \`reason\` (your own words to yourself on main).
 - If you could not do your part, say why in your final reply.
 `;
 
-export const SUB_BRANCH_INSTRUCTIONS = `You hold \`fork\` and \`stop\` for your child skill catalog below. You may use your own linked skills
+export const SUB_BRANCH_INSTRUCTIONS = `You hold \`graft_fork\` and \`graft_stop\` for your child skill catalog below. You may use your own linked skills
 directly, and fork child branches for any part covered by a child skill in your catalog:
-- \`fork(current={...}, detached=[{...}, ...])\` starts child branches in one call, using the same
+- \`graft_fork(current={...}, detached=[{...}, ...])\` starts child branches in one call, using the same
   \`{id?, skills, messages, reason?}\` shape (\`current\` also accepts \`wake?\`, default \`true\`). Select
   only skill names from your child skill catalog below (and \`"search"\` if you hold it). Never
   select \`fork\`, \`merge\`, or \`detached\`.
@@ -363,29 +376,29 @@ directly, and fork child branches for any part covered by a child skill in your 
   when one or more child branches should work out of sight in parallel and report back to you here.
 - Every child branch merges back into this branch when it finishes, and you resume here with its
   result before merging back into your parent. If you fork detached child branches and have nothing
-  else to do until they finish, end your step without calling \`merge\`; you will resume automatically
+  else to do until they finish, end your step without calling \`graft_merge\`; you will resume automatically
   once they merge back here.
 - Anything a detached child branch wrote has NOT been shown to the user. Before this branch ends or
-  calls \`merge\`, always tell the user in your own reply what your detached child branches found
-  (never put user-facing findings only inside \`merge(reason)\` — the user never sees it).
-- \`stop(ids=[...])\` stops detached child branches of yours that are still running.
+  calls \`graft_merge\`, always tell the user in your own reply what your detached child branches found
+  (never put user-facing findings only inside \`graft_merge(reason)\` — the user never sees it).
+- \`graft_stop(ids=[...])\` stops detached child branches of yours that are still running.
 `;
 
-export const SUB_DETACHED_BRANCH_INSTRUCTIONS = `You hold \`fork\` and \`stop\` for your child skill catalog below. Because this is a detached branch
+export const SUB_DETACHED_BRANCH_INSTRUCTIONS = `You hold \`graft_fork\` and \`graft_stop\` for your child skill catalog below. Because this is a detached branch
 with no line to the user, you can only fork \`detached\` child branches (never \`current\`):
-- \`fork(detached=[{id?, skills, messages, reason?}, ...])\` starts one or more detached child
+- \`graft_fork(detached=[{id?, skills, messages, reason?}, ...])\` starts one or more detached child
   branches in parallel. Select only skill names from your child skill catalog below (and \`"search"\`
   if you hold it). Never select \`fork\`, \`merge\`, or \`detached\`.
 - Point \`messages\` at the integer row ids from your view (\`[#id]\` on user messages or the
   previous assistant message ids noted above them; never echo \`[#id]\` in your own replies).
-- After forking detached child branches, end your step without calling \`merge\`; you will resume
+- After forking detached child branches, end your step without calling \`graft_merge\`; you will resume
   here once they finish and merge back, so you can synthesize your final reply before this branch
   merges into its parent.
-- \`stop(ids=[...])\` stops detached child branches of yours that are still running.
+- \`graft_stop(ids=[...])\` stops detached child branches of yours that are still running.
 `;
 
 export const SEARCH_TOOL: ToolDefinition = {
-  name: "search",
+  name: GRAFT_TOOL_SEARCH,
   description:
     "Full-text search over out-of-view committed messages and merged branches' tool " +
     "outputs across sessions in this project store (pass scope='session' to limit " +
@@ -401,28 +414,28 @@ export const SEARCH_TOOL: ToolDefinition = {
   ),
 };
 
-export const SEARCH_INSTRUCTIONS = `Both main and forked branches can hold \`search(query, limit?, scope?)\`, which runs full-text search
+export const SEARCH_INSTRUCTIONS = `Both main and forked branches can hold \`graft_search(query, limit?, scope?)\`, which runs full-text search
 over out-of-view committed messages and merged branches' raw tool outputs across sessions in this
 project store (pass \`scope="session"\` to restrict to the current session; rows already in your
 current view, still-running branches, and withdrawn messages are excluded).
-- ONLY call \`search\` when you are missing a specific fact, identifier, quote, or tool output that
-  is NOT already visible in your messages above. Never call \`search\` to double-check things you can
+- ONLY call \`graft_search\` when you are missing a specific fact, identifier, quote, or tool output that
+  is NOT already visible in your messages above. Never call \`graft_search\` to double-check things you can
   already see.
-- NEVER query \`.graft/sessions.db\` via \`bash\` / \`sqlite3\` — always use the \`search\` tool instead.
+- NEVER query \`.graft/sessions.db\` via \`bash\` / \`sqlite3\` — always use the \`graft_search\` tool instead.
 - Hits from prior sessions are labeled with their session id and date — treat older sessions as
   historical context and verify against current files before assuming code hasn't changed.
 - Make one short query per fact (2-3 specific keywords like \`ERR-8492\` or \`14.7 cpu_pct\`), not one
   long query combining unrelated topics.
 - On main: when a request needs a detail from an earlier merged branch's tool output (or a prior
-  session) that is NOT visible in your messages above, call \`search\` directly (or let the forked
-  branch call \`search\`, passing \`"search"\` in \`skills\` if branches do not inherit it automatically).
+  session) that is NOT visible in your messages above, call \`graft_search\` directly (or let the forked
+  branch call \`graft_search\`, passing \`"search"\` in \`skills\` if branches do not inherit it automatically).
 `;
 
 export const SEARCH_SKILL: Skill = {
   name: "search",
   description:
     "Shipped capability. Search committed conversation history and merged branch outputs " +
-    "with search(query). Grant to a branch only when it needs details not passed in messages.",
+    "with graft_search(query). Grant to a branch only when it needs details not passed in messages.",
   instructions: SEARCH_INSTRUCTIONS,
   tools: [SEARCH_TOOL],
 };
@@ -435,7 +448,7 @@ export const CATALOG: readonly Skill[] = [
     instructions: BRANCH_INSTRUCTIONS,
     tools: [
       {
-        name: "fork",
+        name: GRAFT_TOOL_FORK,
         description:
           "Fork yourself in one call; you stay on main. `current`: a new " +
           "branch that talks with the user for one turn; `detached`: new " +
@@ -978,9 +991,7 @@ export function syncSkills(
   tools?: Record<string, ToolDefinition> | null,
   skills?: readonly Skill[] | null,
 ): string[] {
-  const { given, prepared, explicitNames } = prepareSkills(tools, skills);
-  const reservedBuiltins = new Set<string>([...BUILTIN, "search"]);
-  const existingNames = new Set(store.skillNames());
+  const { given, prepared } = prepareSkills(tools, skills);
   const activeNames = prepared.map((s) => s.name);
 
   store.db.exec("BEGIN");
@@ -989,13 +1000,6 @@ export function syncSkills(
       store.upsertTool(toolDef);
     }
     for (const skill of prepared) {
-      if (
-        reservedBuiltins.has(skill.name) &&
-        existingNames.has(skill.name) &&
-        !explicitNames.has(skill.name)
-      ) {
-        continue;
-      }
       store.upsertSkill(skill);
     }
     store.pruneUnreferencedSkills(activeNames);

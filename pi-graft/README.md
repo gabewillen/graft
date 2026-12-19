@@ -35,15 +35,15 @@ pi -e ./pi-graft
 ## Architecture (Native Pi Lifecycle & Composability)
 
 1. **Native Pi Lifecycle & Extension Composability:**
-   - Registers `fork`, `stop`, and `search` as real Pi tools (`pi.registerTool`) without intercepting `pi.on("input")` — so slash commands, prompt templates, `/skill:...`, native Escape cancellation, and other extensions (`@kky42/pi-goal`, `pi-web-access`, MCP servers) compose cleanly.
+   - Registers `graft_fork`, `graft_stop`, and `graft_search` as real Pi tools (`pi.registerTool`) without intercepting `pi.on("input")` — so slash commands, prompt templates, `/skill:...`, native Escape cancellation, and other extensions (`@kky42/pi-goal`, `pi-web-access`, MCP servers) compose cleanly (with zero collision against third-party tools named `search`, `fork`, `stop`, or `merge`).
    - Injects Graft's minimal `main` coordination instructions + progressive skill catalog into `before_agent_start`'s `systemPromptOptions.sections.graft` without modifying Pi's base system prompt (`AGENTS.md`/`CLAUDE.md`, custom `SYSTEM.md`, tool guidelines, `<available_skills>`, or other extensions' sections).
    - Keeps `main`'s append-only SQLite + FTS5 timeline in sync via `before_agent_start` and `message_end`, and projects Graft's deterministic pointer-joined working view via `pi.on("context")` (while preserving trailing custom messages injected by other extensions such as `pi-goal` reminders).
 2. **Live Workspace Tools, Third-Party/MCP Tools & Real Pi Skills:**
-   - Syncs Pi's live `ExtensionToolContext.tools` (built-ins honoring `--tools`/`--no-tools`, third-party extension tools like `web_search`, and MCP tools) into Graft's `Host` with `AbortSignal` cancellation propagation, keeping them available on **both** `main` and every `current` and `detached` branch (with `search` always granted to branches).
-   - Discovers Pi's real `SKILL.md` skills (via Pi's `loadSkills` and `pi.getCommands()`), syncing them directly into Graft's catalog. Fork with `skills: ["<pi-skill>"]` to load a Pi skill's full instructions into a clean branch, or omit `skills` / pass `skills: []` for plain isolated or parallel `detached` branches.
+   - Syncs Pi's live `ExtensionToolContext.tools` (built-ins honoring `--tools`/`--no-tools`, third-party extension tools like `web_search` or `search`, and MCP tools) into Graft's `Host` with `AbortSignal` cancellation propagation, keeping them available on **both** `main` and every `current` and `detached` branch (with `graft_search` and `graft_merge` always granted to branches).
+   - Discovers Pi's real `SKILL.md` skills (via Pi's `loadSkills` and `pi.getCommands()`), syncing them directly into Graft's catalog. Call `graft_fork` with `skills: ["<pi-skill>"]` to load a Pi skill's full instructions into a clean branch, or omit `skills` / pass `skills: []` for plain isolated or parallel `detached` branches.
 3. **Pi Provider Bridge (`PiModelProvider`):** Routes every forked branch call through `ctx.modelRegistry.streamSimple(...)`. Live `/model` and thinking-level changes apply immediately, and per-call-site overrides (`GRAFT_MODEL_ORIGINAL`, `GRAFT_MODEL_BRANCH`, `GRAFT_EFFORT_BRANCH`, etc.) resolve through Pi's registry.
-4. **Native `fork` Tool Card & Background Detached Branches:**
-   - Live `current`-branch progress (step count, streamed thinking excerpt, active/recent tools, and streamed reply) streams directly into Pi's native `fork` tool card via `onUpdate` — no duplicate live widget below it.
+4. **Native `graft_fork` Tool Card & Background Detached Branches:**
+   - Live `current`-branch progress (step count, streamed thinking excerpt, active/recent tools, and streamed reply) streams directly into Pi's native `graft_fork` tool card via `onUpdate` — no duplicate live widget below it.
    - Status bar (`graft: idle` / `graft: branch:<id>` / `graft: N detached`) shows active work, and the `graft-branches` widget renders exclusively for concurrent `detached` background branches.
    - Pi's native Escape (`AbortSignal`) cancels the active `current` branch cleanly and aborts in-flight streams and tools.
    - Detached branches run concurrently on `@stateforward/hsm.ts` `BACKGROUND` state machines and wake `main` via hidden `graft-merge` follow-up messages (`triggerTurn: true, deliverAs: "followUp"`) when they merge.
@@ -58,7 +58,7 @@ pi -e ./pi-graft
 | `--no-graft` | boolean | `false` | Start Pi with Graft disabled (enable later with `/graft on`) |
 | `--graft-db <path>` | string | `<cwd>/.graft/sessions.db` | Override the SQLite database path |
 | `--graft-skills-dir <dir>` | string | *(none)* | Load additional `SKILL.md` skills into Graft |
-| `--graft-min-branch-skills <n\|none>` | string | `2` | Minimum child skills required for a branch to gain `fork` (`none` auto-links all) |
+| `--graft-min-branch-skills <n\|none>` | string | `2` | Minimum child skills required for a branch to gain `graft_fork` (`none` auto-links all) |
 
 ---
 

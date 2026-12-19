@@ -77,6 +77,10 @@ import {
 } from "./telemetry.js";
 import {
   CallToolResult,
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_MERGE,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
   byName,
   createToolContext,
   invokeTool,
@@ -153,7 +157,7 @@ export class Ran {
 
 export const NOT_RUN_INTERRUPTED = new NotRun("not executed: the turn was interrupted");
 export const NOT_RUN_JOINING = new NotRun("not executed: this branch is merging");
-export const NOT_RUN_BESIDE_BRANCH = new NotRun("not executed: call fork on its own");
+export const NOT_RUN_BESIDE_BRANCH = new NotRun(`not executed: call ${GRAFT_TOOL_FORK} on its own`);
 /** How much of a branch's error its merge result quotes. */
 export const FAILURE_CHARS = 600;
 export const LONE_DETACHED =
@@ -209,7 +213,7 @@ export function mergeInputProblem(args: unknown): string | null {
     }
   }
   return (
-    `merged without your reason: merge takes only an optional \`reason\`, a string of at most ` +
+    `merged without your reason: ${GRAFT_TOOL_MERGE} takes only an optional \`reason\`, a string of at most ` +
     `${REASON_CHARS} characters`
   );
 }
@@ -244,7 +248,7 @@ export function mergeResult(opts: MergeResultOptions): string {
   } else if (reason === "out_of_scope") {
     head =
       `${name} merged without answering the user's last message: that message is yours to ` +
-      "answer now (answer it here, or fork for it).";
+      `answer now (answer it here, or call \`${GRAFT_TOOL_FORK}\` for it).`;
   } else if (focus) {
     head =
       `${name} merged. Its replies${above} already reached the user: do not repeat them. If it asked the ` +
@@ -261,7 +265,7 @@ export function mergeResult(opts: MergeResultOptions): string {
   }
   const tail =
     "Do not describe still-running work as finished. Go on with what the user asked for that is " +
-    "still to do (fork for it), unless a still-running branch of yours is already doing it; if " +
+    `still to do (call \`${GRAFT_TOOL_FORK}\` for it), unless a still-running branch of yours is already doing it; if ` +
     "nothing is left to do or say, end your turn without saying anything.";
   return [head, dropped, running, tail].filter(Boolean).join(" ");
 }
@@ -554,7 +558,7 @@ export function branchEntries(args: unknown): [BranchEntry[], string[]] {
     return [
       [],
       [
-        `\`fork\` takes \`current\` (one branch), \`detached\` (a list of branches), or both; each branch is ${ENTRY_SHAPE}`,
+        `\`${GRAFT_TOOL_FORK}\` takes \`current\` (one branch), \`detached\` (a list of branches), or both; each branch is ${ENTRY_SHAPE}`,
       ],
     ];
   }
@@ -577,11 +581,11 @@ export function branchEntries(args: unknown): [BranchEntry[], string[]] {
   if (rawList.length === 0) {
     return [
       [],
-      [`\`fork\` needs \`current\`, a non-empty \`detached\`, or both; each branch is ${ENTRY_SHAPE}`],
+      [`\`${GRAFT_TOOL_FORK}\` needs \`current\`, a non-empty \`detached\`, or both; each branch is ${ENTRY_SHAPE}`],
     ];
   }
   const v: string[] = extra.map(
-    (k) => `unknown field ${echo(k)} (\`fork\` takes \`current\` and \`detached\`)`,
+    (k) => `unknown field ${echo(k)} (\`${GRAFT_TOOL_FORK}\` takes \`current\` and \`detached\`)`,
   );
   const entries: BranchEntry[] = [];
   for (const [label, raw, focus] of rawList) {
@@ -1273,7 +1277,7 @@ export class Host implements MachineHost {
     }
     let count = 0;
     for (const r of rows.slice(lastUser + 1)) {
-      if (r.kind === "tool_result" && r.tool_name === "fork") {
+      if (r.kind === "tool_result" && r.tool_name === GRAFT_TOOL_FORK) {
         try {
           const data = JSON.parse(r.content) as Record<string, unknown>;
           if (data && typeof data === "object" && !data.is_error) {
@@ -1539,7 +1543,7 @@ export class Host implements MachineHost {
         continue;
       }
       seen.add(t.name);
-      if (this.allowEmptySkills && t.name === "fork") {
+      if (this.allowEmptySkills && t.name === GRAFT_TOOL_FORK) {
         out.push(coexistForkTool(t));
       } else {
         out.push(t);
@@ -1613,20 +1617,20 @@ export class Host implements MachineHost {
   search(tl: string, rawInput: unknown): [string, boolean] {
     return withSpanSync("graft.search", { "graft.tool_kind": "search" }, () => {
       if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-        return ["search input must be an object with a non-empty string 'query'", true];
+        return [`${GRAFT_TOOL_SEARCH} input must be an object with a non-empty string 'query'`, true];
       }
       const inp = rawInput as Record<string, unknown>;
       const query = inp.query;
       if (typeof query !== "string" || !query.trim()) {
-        return ["search requires a non-empty string 'query'", true];
+        return [`${GRAFT_TOOL_SEARCH} requires a non-empty string 'query'`, true];
       }
       const limit = inp.limit === undefined ? 5 : inp.limit;
       if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1) {
-        return ["search 'limit' must be a positive integer", true];
+        return [`${GRAFT_TOOL_SEARCH} 'limit' must be a positive integer`, true];
       }
       const scope = inp.scope === undefined ? "project" : inp.scope;
       if (scope !== "project" && scope !== "session") {
-        return ["search 'scope' must be 'project' or 'session'", true];
+        return [`${GRAFT_TOOL_SEARCH} 'scope' must be 'project' or 'session'`, true];
       }
       const visible = new Set(this.store.workingView(tl).map((r) => r.row_id));
       const hits = this.store.search(query, {
@@ -2010,7 +2014,7 @@ export class Host implements MachineHost {
         throw new Error(`${tl} view invalid before model call: ${violations.join("; ")}`);
       }
       const tools = this._toolsFor(tl);
-      const tagIds = tools.some((t) => t.name === "fork");
+      const tagIds = tools.some((t) => t.name === GRAFT_TOOL_FORK);
       const [blocks, last] = await this.complete(
         this.role(tl),
         this.system(tl),
@@ -2054,8 +2058,8 @@ export class Host implements MachineHost {
       }
 
       const allowed = new Set(tools.map((t) => t.name));
-      const joinUse = uses.find((u) => u.name === "merge" && allowed.has("merge"));
-      const branchUse = uses.find((u) => u.name === "fork" && allowed.has("fork"));
+      const joinUse = uses.find((u) => u.name === GRAFT_TOOL_MERGE && allowed.has(GRAFT_TOOL_MERGE));
+      const branchUse = uses.find((u) => u.name === GRAFT_TOOL_FORK && allowed.has(GRAFT_TOOL_FORK));
 
       if (joinUse) {
         const results: ToolResultRecord[] = uses
@@ -2071,9 +2075,9 @@ export class Host implements MachineHost {
         if (this.provider.retag) {
           this.provider.retag(last, `${this.role(tl)}:branch_tx`);
         }
-        const cancels = uses.filter((u) => u !== branchUse && u.name === "stop");
+        const cancels = uses.filter((u) => u !== branchUse && u.name === GRAFT_TOOL_STOP);
         const others: ToolResultRecord[] = uses
-          .filter((u) => u !== branchUse && u.name !== "stop")
+          .filter((u) => u !== branchUse && u.name !== GRAFT_TOOL_STOP)
           .map((u) => ({ use: u, content: NOT_RUN_BESIDE_BRANCH, isError: true }));
         this._storeResults(tl, others);
         const cancel = cancels.length > 0 ? this._cancelRequest(tl, cancels) : null;
@@ -2088,25 +2092,25 @@ export class Host implements MachineHost {
       for (const u of uses) {
         await this.mayContinue(tl);
         const toolName = u.name ?? "";
-        if (toolName === "stop") {
+        if (toolName === GRAFT_TOOL_STOP) {
           cancels.push(u);
         } else if (!allowed.has(toolName)) {
           const absent = new NotRun(`tool '${toolName}' is not available to you`);
           this._storeResults(tl, [{ use: u, content: absent, isError: true }]);
-        } else if (toolName === "search") {
+        } else if (toolName === GRAFT_TOOL_SEARCH) {
           const started = Date.now();
           const query =
             u.input && typeof u.input === "object" && !Array.isArray(u.input)
               ? String((u.input as Record<string, unknown>).query ?? "").trim().slice(0, 60)
               : "";
-          const summary = query ? `search "${query}"` : "search";
+          const summary = query ? `${GRAFT_TOOL_SEARCH} "${query}"` : GRAFT_TOOL_SEARCH;
           const branchName = this.store.nameOf(tl);
           this._onBranchEvent?.({
             type: "tool_activity",
             timeline: tl,
             branchName,
             kind,
-            tool: "search",
+            tool: GRAFT_TOOL_SEARCH,
             summary,
             phase: "start",
           });
@@ -2117,14 +2121,14 @@ export class Host implements MachineHost {
             timeline: tl,
             branchName,
             kind,
-            tool: "search",
+            tool: GRAFT_TOOL_SEARCH,
             summary,
             phase: "end",
             isError: err,
             durationMs,
           });
           this.trace(
-            `[${tl}] search(${JSON.stringify(u.input)}) -> ${err ? "error" : `${content.length} chars`}`,
+            `[${tl}] ${GRAFT_TOOL_SEARCH}(${JSON.stringify(u.input)}) -> ${err ? "error" : `${content.length} chars`}`,
           );
           await this._storeRan(tl, { use: u, content: new Ran(content), isError: err });
         } else {
@@ -2152,8 +2156,8 @@ export class Host implements MachineHost {
     this.failures.set(
       tl,
       given !== undefined
-        ? `it used all ${limit} model steps you gave it (\`steps\`) before it finished; fork again, with more steps or none, to go on`
-        : `it used all ${limit} model steps a turn may take before it finished; fork again to go on`,
+        ? `it used all ${limit} model steps you gave it (\`steps\`) before it finished; call \`${GRAFT_TOOL_FORK}\` again, with more steps or none, to go on`
+        : `it used all ${limit} model steps a turn may take before it finished; call \`${GRAFT_TOOL_FORK}\` again to go on`,
     );
     return makeRunOutcome("exhausted");
   }
@@ -2352,7 +2356,7 @@ export class Host implements MachineHost {
     }
     if (!closing) {
       for (const r of rows.slice(start, end)) {
-        if (r.kind === "tool_use" && r.tool_name === "merge") {
+        if (r.kind === "tool_use" && r.tool_name === GRAFT_TOOL_MERGE) {
           try {
             const parsed = JSON.parse(r.content) as { id?: string };
             if (parsed.id && merged.has(parsed.id)) {
@@ -2370,7 +2374,7 @@ export class Host implements MachineHost {
       owner_timeline: child,
       role: "assistant",
       kind: "tool_use",
-      tool_name: "merge",
+      tool_name: GRAFT_TOOL_MERGE,
       content: JSON.stringify(use),
       harness: 1,
     };
@@ -2877,7 +2881,7 @@ export class Host implements MachineHost {
       const errText = described(err);
       this._rollBack(src, txs, { args: branch.use.input, error: errText });
       this.trace(`[${src}] branch refused: internal error: ${errText}`);
-      return `fork refused; no branch was started: internal error (${errText}).\nCall fork once more.`;
+      return `${GRAFT_TOOL_FORK} refused; no branch was started: internal error (${errText}).\nCall ${GRAFT_TOOL_FORK} once more.`;
     }
   }
 
@@ -2908,7 +2912,7 @@ export class Host implements MachineHost {
       1,
       sanitizeAttributes({ "graft.outcome": "refused" }),
     );
-    return `fork refused; no branch was started: ${detail}.\nCall fork once more.`;
+    return `${GRAFT_TOOL_FORK} refused; no branch was started: ${detail}.\nCall ${GRAFT_TOOL_FORK} once more.`;
   }
 
   private _resolveBranchSkills(requested: readonly string[], focus: boolean): [string[], boolean] {
@@ -3131,9 +3135,9 @@ export class Host implements MachineHost {
             ]
           : violations;
       return (
-        "fork refused; no branch was started:\n- " +
+        `${GRAFT_TOOL_FORK} refused; no branch was started:\n- ` +
         shown.join("\n- ") +
-        "\nFix the branches and call fork once more." +
+        `\nFix the branches and call ${GRAFT_TOOL_FORK} once more.` +
         index
       );
     }

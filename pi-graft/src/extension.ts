@@ -5,7 +5,7 @@
  * (`@kky42/pi-goal`, `pi-web-access`, MCP servers, slash commands, prompt templates, `/skill:...`,
  * and native Esc cancellation):
  *
- * - Registers `fork`, `stop`, and `search` as real Pi tools (`pi.registerTool`).
+ * - Registers `graft_fork`, `graft_stop`, and `graft_search` as real Pi tools (`pi.registerTool`).
  * - Injects Graft's `main` coordination instructions + progressive skill catalog into
  *   `before_agent_start`'s `systemPromptOptions.sections.graft` without modifying Pi's prompt.
  * - Keeps `main`'s append-only SQLite + FTS5 timeline (`rootTl`) in sync via `before_agent_start`
@@ -13,7 +13,7 @@
  *   `pi.on("context")` (while preserving other extensions' injected custom messages).
  * - Syncs Pi's live `ExtensionToolContext.tools` (built-ins + extension tools + MCP tools) into
  *   Graft's `Host` and runs every `current` and `detached` branch on genuine `@stateforward/hsm.ts`
- *   state machines (`TIMELINE` and `BACKGROUND`) with `search` always granted to branches.
+ *   state machines (`TIMELINE` and `BACKGROUND`) with `graft_search` always granted to branches.
  */
 
 import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -51,6 +51,7 @@ import {
 import { Store, type Skill } from "./db.js";
 import {
   Host,
+  NOT_RUN_BESIDE_BRANCH,
   type BranchLifecycleEvent,
   type ForkContext,
   type TextDeltaEvent,
@@ -68,7 +69,14 @@ import {
   loadSkills,
   syncSkills,
 } from "./skills.js";
-import { byName, type ToolDefinition } from "./tools.js";
+import {
+  GRAFT_TOOL_FORK,
+  GRAFT_TOOL_SEARCH,
+  GRAFT_TOOL_STOP,
+  RESERVED,
+  byName,
+  type ToolDefinition,
+} from "./tools.js";
 
 /**
  * The model steps one turn of a timeline may take: none for main and a current branch (the user is
@@ -77,15 +85,15 @@ import { byName, type ToolDefinition } from "./tools.js";
  */
 export const STEP_LIMIT = Number.POSITIVE_INFINITY;
 
-const GRAFT_REGISTERED_TOOLS = ["fork", "stop", "search"] as const;
-const GRAFT_OWN_TOOL_SET: ReadonlySet<string> = new Set(["fork", "stop", "search", "merge"]);
+const GRAFT_REGISTERED_TOOLS = [GRAFT_TOOL_FORK, GRAFT_TOOL_STOP, GRAFT_TOOL_SEARCH] as const;
+const GRAFT_OWN_TOOL_SET: ReadonlySet<string> = RESERVED;
 const BUILTIN_SET: ReadonlySet<string> = new Set(BUILTIN);
 
 const BASE_FORK_TOOL_DEF: ToolDefinition =
   CATALOG.find((s) => s.name === "fork")?.tools.find(
-    (t): t is ToolDefinition => typeof t !== "string" && t.name === "fork",
+    (t): t is ToolDefinition => typeof t !== "string" && t.name === GRAFT_TOOL_FORK,
   ) ?? {
-    name: "fork",
+    name: GRAFT_TOOL_FORK,
     description: "Fork current or detached branches from main.",
     inputSchema: { type: "object", properties: {} },
   };
@@ -170,7 +178,7 @@ function isInternalGraftCustomType(customType: string | undefined): boolean {
 
 function formatForkCallSummary(args: Record<string, unknown> | undefined): string {
   if (!args || typeof args !== "object") {
-    return "fork";
+    return GRAFT_TOOL_FORK;
   }
   const parts: string[] = [];
   const cur = args.current as Record<string, unknown> | undefined;
@@ -196,7 +204,7 @@ function formatForkCallSummary(args: Record<string, unknown> | undefined): strin
     });
     parts.push(`detached: ${labels.join(", ")}`);
   }
-  return parts.length > 0 ? `fork ${parts.join(" | ")}` : "fork";
+  return parts.length > 0 ? `${GRAFT_TOOL_FORK} ${parts.join(" | ")}` : GRAFT_TOOL_FORK;
 }
 
 export default function graftExtension(pi: ExtensionAPI): void {
@@ -576,9 +584,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
 
   // ------------------------------------------------------------------ Registered Pi Tools
   pi.registerTool<Record<string, unknown>, ForkToolDetails>({
-    name: "fork",
-    label: "Fork",
+    name: GRAFT_TOOL_FORK,
+    label: "Graft Fork",
     description: COEXIST_FORK_DEF.description,
+    promptSnippet: "Fork current or parallel detached Graft branches from main",
     parameters: COEXIST_FORK_DEF.inputSchema,
     executionMode: "sequential",
     execute: async (
@@ -699,9 +708,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool<Record<string, unknown>, { isError?: boolean }>({
-    name: "stop",
-    label: "Stop",
+    name: GRAFT_TOOL_STOP,
+    label: "Graft Stop",
     description: CANCEL_TOOL.description,
+    promptSnippet: "Stop running detached Graft branches by id",
     parameters: CANCEL_TOOL.inputSchema,
     executionMode: "sequential",
     execute: async (
@@ -731,9 +741,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool<Record<string, unknown>, { query?: string; isError?: boolean }>({
-    name: "search",
-    label: "Search",
+    name: GRAFT_TOOL_SEARCH,
+    label: "Graft Search",
     description: SEARCH_TOOL.description,
+    promptSnippet: "Full-text search over out-of-view committed Graft history and merged branch outputs",
     parameters: SEARCH_TOOL.inputSchema,
     executionMode: "parallel",
     execute: async (
@@ -1027,7 +1038,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
         toolCalls.length > 0
           ? {
               ids: new Set(toolCalls.map((tc) => tc.id)),
-              hasFork: toolCalls.some((tc) => tc.name === "fork"),
+              hasFork: toolCalls.some((tc) => tc.name === GRAFT_TOOL_FORK),
             }
           : null;
       const blocks = fromPiAssistantMessage(assistantMsg);
@@ -1060,7 +1071,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     if (!enabled || !bridge || event.parentToolCallId) {
       return;
     }
-    if (event.toolName === "fork" || event.toolName === "stop") {
+    if (event.toolName === GRAFT_TOOL_FORK || event.toolName === GRAFT_TOOL_STOP) {
       return;
     }
 
@@ -1075,7 +1086,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
           const m = (entry as { message?: AssistantMessage }).message;
           if (m?.role === "assistant") {
             const calls = (m.content ?? []).filter((b): b is ToolCall => b.type === "toolCall");
-            if (calls.some((c) => c.id === event.toolCallId) && calls.some((c) => c.name === "fork")) {
+            if (
+              calls.some((c) => c.id === event.toolCallId) &&
+              calls.some((c) => c.name === GRAFT_TOOL_FORK)
+            ) {
               hasForkInTurn = true;
             }
             break;
@@ -1086,7 +1100,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
 
     if (hasForkInTurn) {
       blockedBesideForkIds.add(event.toolCallId);
-      return { block: true, reason: "not executed: call fork on its own" };
+      return { block: true, reason: NOT_RUN_BESIDE_BRANCH.text };
     }
   });
 
