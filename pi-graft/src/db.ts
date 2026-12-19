@@ -1428,8 +1428,11 @@ export function rowBlock(r: RenderableRow, tagIds = false): ContentBlock {
     if (r.harness) {
       return { type: "text", text: r.content, harness: true };
     }
+    // Never inject [#id] into assistant message text: autoregressive models mimic prior
+    // assistant prefixes and echo [#N] in replies. User text rows carry [#id], and preceding
+    // assistant text row ids are carried in a user-side harness block by render().
     const text =
-      tagIds && r.row_id !== undefined && r.row_id !== null
+      tagIds && r.row_id !== undefined && r.row_id !== null && r.role === "user"
         ? `[#${r.row_id}] ${r.content}`
         : r.content;
     return { type: "text", text };
@@ -1456,17 +1459,41 @@ export function rowBlock(r: RenderableRow, tagIds = false): ContentBlock {
 
 /**
  * Neutral messages `[{role, content:[blocks]}]`: consecutive same-role rows merge.
- * `tagIds=true` prefixes each non-harness text row with its immutable `[#<row_id>]` pointer
- * (used on main so `fork` can pass integer row ids on the first try without breaking prefix cache).
+ * `tagIds=true` prefixes each non-harness user text row with its immutable `[#<row_id>]`
+ * pointer and carries preceding non-harness assistant text row ids in a user-side harness block
+ * (used on main so `fork` can pass integer row ids on the first try without injecting `[#id]`
+ * into assistant turns or breaking prefix cache).
  */
 export function render(rows: readonly RenderableRow[], tagIds = false): NeutralMessage[] {
   const msgs: NeutralMessage[] = [];
+  const pendingAssistantIds: number[] = [];
   for (const r of rows) {
     const block = rowBlock(r, tagIds);
+    const extra: ContentBlock[] = [];
+    if (tagIds) {
+      if (
+        r.role === "assistant" &&
+        r.kind === "text" &&
+        !r.harness &&
+        !r.withdrawn &&
+        r.row_id !== undefined &&
+        r.row_id !== null
+      ) {
+        pendingAssistantIds.push(r.row_id);
+      } else if (r.role === "user" && r.kind === "text" && pendingAssistantIds.length > 0) {
+        const note =
+          pendingAssistantIds.length === 1
+            ? `(harness note: previous assistant message id: #${pendingAssistantIds[0]})`
+            : `(harness note: previous assistant message ids: ${pendingAssistantIds.map((rid) => `#${rid}`).join(", ")})`;
+        extra.push({ type: "text", text: note, harness: true });
+        pendingAssistantIds.length = 0;
+      }
+    }
+    const blocks = extra.length > 0 ? [...extra, block] : [block];
     if (msgs.length > 0 && msgs[msgs.length - 1].role === r.role) {
-      msgs[msgs.length - 1].content.push(block);
+      msgs[msgs.length - 1].content.push(...blocks);
     } else {
-      msgs.push({ role: r.role, content: [block] });
+      msgs.push({ role: r.role, content: blocks });
     }
   }
   return msgs;

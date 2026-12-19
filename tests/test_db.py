@@ -64,6 +64,43 @@ def test_render_merges_consecutive_roles():
     assert len(msgs[0]["content"]) == 2
 
 
+def test_render_tag_ids_keeps_assistant_turns_clean_and_prefix_stable():
+    rows_t1 = [row(1, "user", "text", "An hour, Roblox.")]
+    rows_t2 = rows_t1 + [
+        row(2, "assistant", "text", "I set the one-hour Roblox limit."),
+        row(3, "user", "text", "Are you sure?"),
+    ]
+    rows_t3 = rows_t2 + [
+        row(4, "assistant", "text", "Yes, checked."),
+        row(5, "assistant", "text", "It is active now."),
+        row(6, "user", "text", "Thanks!"),
+    ]
+    m1 = render(rows_t1, tag_ids=True)
+    m2 = render(rows_t2, tag_ids=True)
+    m3 = render(rows_t3, tag_ids=True)
+
+    # Prefix immutability across turns (KV-cache contract).
+    assert m2[:len(m1)] == m1
+    assert m3[:len(m2)] == m2
+
+    # Assistant turns never carry [#id] prefixes.
+    for m in m3:
+        if m["role"] == "assistant":
+            for b in m["content"]:
+                assert "[#" not in b["text"]
+
+    # Preceding assistant text row ID(s) travel in a user-side harness block on the next user turn.
+    assert m2[1]["content"] == [{"type": "text", "text": "I set the one-hour Roblox limit."}]
+    assert m2[2]["content"] == [
+        {"type": "text", "text": "(harness note: previous assistant message id: #2)", "harness": True},
+        {"type": "text", "text": "[#3] Are you sure?"},
+    ]
+    assert m3[4]["content"] == [
+        {"type": "text", "text": "(harness note: previous assistant message ids: #4, #5)", "harness": True},
+        {"type": "text", "text": "[#6] Thanks!"},
+    ]
+
+
 def test_valid_view():
     rows = [row(1, "user", "text", "hi"), use(2, "u1"), res(3, "u1"), row(4, "user", "text", "next")]
     assert validate(rows, "o") == []

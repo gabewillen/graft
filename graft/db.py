@@ -778,7 +778,12 @@ def row_block(r: dict, tag_ids: bool = False) -> dict:
             return {"type": "text", "text": WITHDRAWN_NOTE + r["content"], "harness": True}
         if r.get("harness"):
             return {"type": "text", "text": r["content"], "harness": True}
-        text = f"[#{r['row_id']}] {r['content']}" if tag_ids and r.get("row_id") is not None else r["content"]
+        # Never inject [#id] into assistant message text: autoregressive models mimic prior
+        # assistant prefixes and echo [#N] in replies. User text rows carry [#id], and preceding
+        # assistant text row ids are carried in a user-side harness block by render().
+        text = (f"[#{r['row_id']}] {r['content']}"
+                if tag_ids and r.get("row_id") is not None and r.get("role") == "user"
+                else r["content"])
         return {"type": "text", "text": text}
     data = json.loads(r["content"])
     if kind == "tool_use":
@@ -791,15 +796,33 @@ def row_block(r: dict, tag_ids: bool = False) -> dict:
 
 def render(rows: list[dict], tag_ids: bool = False) -> list[dict]:
     """Neutral messages [{role, content:[blocks]}]: consecutive same-role rows merge.
-    `tag_ids=True` prefixes each non-harness text row with its immutable `[#<row_id>]` pointer
-    (used on main so `fork` can pass integer row ids on the first try without breaking prefix cache)."""
+    `tag_ids=True` prefixes each non-harness user text row with its immutable `[#<row_id>]`
+    pointer and carries preceding non-harness assistant text row ids in a user-side harness block
+    (used on main so `fork` can pass integer row ids on the first try without injecting `[#id]`
+    into assistant turns or breaking prefix cache)."""
     msgs: list[dict] = []
+    pending_assistant_ids: list[int] = []
     for r in rows:
         block = row_block(r, tag_ids=tag_ids)
+        extra: list[dict] = []
+        if tag_ids:
+            if (r["role"] == "assistant" and r["kind"] == "text"
+                    and not r.get("harness") and not r.get("withdrawn")
+                    and r.get("row_id") is not None):
+                pending_assistant_ids.append(r["row_id"])
+            elif r["role"] == "user" and r["kind"] == "text" and pending_assistant_ids:
+                if len(pending_assistant_ids) == 1:
+                    note = f"(harness note: previous assistant message id: #{pending_assistant_ids[0]})"
+                else:
+                    ids = ", ".join(f"#{rid}" for rid in pending_assistant_ids)
+                    note = f"(harness note: previous assistant message ids: {ids})"
+                extra.append({"type": "text", "text": note, "harness": True})
+                pending_assistant_ids.clear()
+        blocks = extra + [block]
         if msgs and msgs[-1]["role"] == r["role"]:
-            msgs[-1]["content"].append(block)
+            msgs[-1]["content"].extend(blocks)
         else:
-            msgs.append({"role": r["role"], "content": [block]})
+            msgs.append({"role": r["role"], "content": blocks})
     return msgs
 
 

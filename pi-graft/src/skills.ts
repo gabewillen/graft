@@ -68,7 +68,8 @@ export const MESSAGES: Record<string, unknown> = {
   maxItems: MAX_MESSAGES,
   items: { type: "integer" },
   description:
-    "The integer row ids (the [#id] numbers shown on messages) of the messages " +
+    "The integer row ids (the [#id] prefixes on user messages or the " +
+    "previous assistant message ids noted above them) of the messages " +
     "this branch starts from. It may be empty if you give a reason.",
 };
 
@@ -190,8 +191,10 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
   into the branch (never \`fork\`, \`merge\`, or \`detached\`). Pass \`["<skill-name>"]\` to load a
   Pi skill's full instructions, or omit / pass \`[]\` for a plain branch with your active workspace
   tools. Include \`"search"\` only when the branch needs to search prior merged history.
-- \`messages\`: integer \`[#id]\` row ids from your messages above that the branch starts from (may
-  be empty when \`reason\` says everything).
+- \`messages\`: integer row ids from your messages above that the branch starts from (user messages
+  carry a \`[#id]\` prefix; previous assistant message ids appear in the harness note above the
+  next user message; never echo \`[#id]\` or harness notes in your own replies). May be empty when
+  \`reason\` says everything.
 - \`reason\`: your own words for that branch's part and anything it needs beyond \`messages\`
   (at most 16000 characters: a full brief fits).
 - \`id\` (optional): short unique branch id (\`[a-z0-9][a-z0-9-]{0,31}\`, never \`"main"\`).
@@ -257,10 +260,12 @@ stays on main.
 FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it names at once. Give
 \`current\`, \`detached\`, or both. Each branch is \`{id?, skills, messages, reason?}\`:
 - \`skills\`: catalog skill names the branch holds (never \`fork\`, \`merge\` or \`detached\`).
-- \`messages\`: the integer row ids (the \`[#id]\` prefix shown on each message) of the messages this
-  branch starts from. The branch sees only those messages, then this fork call. You choose what
-  each branch sees, as a git branch is cut from the commits you pick: point it at the row ids its
-  part needs. It may be empty when \`reason\` says everything.
+- \`messages\`: the integer row ids of the messages this branch starts from (user messages carry a
+  \`[#id]\` prefix; previous assistant message ids appear in the harness note above the next user
+  message; never echo \`[#id]\` or harness notes in your own replies). The branch sees only those
+  messages, then this fork call. You choose what each branch sees, as a git branch is cut from the
+  commits you pick: point it at the row ids its part needs. It may be empty when \`reason\` says
+  everything.
 - \`reason\`: your own words for that branch: which part of the request is its own, and anything it
   needs that the messages do not say. The branch reads it in this fork call. Give every branch a
   reason when the request has several parts, so each one knows its part.
@@ -349,7 +354,8 @@ directly, and fork child branches for any part covered by a child skill in your 
   \`{id?, skills, messages, reason?}\` shape (\`current\` also accepts \`wake?\`, default \`true\`). Select
   only skill names from your child skill catalog below (and \`"search"\` if you hold it). Never
   select \`fork\`, \`merge\`, or \`detached\`.
-- Point \`messages\` at the integer \`[#id]\` row ids from your view that each child branch needs.
+- Point \`messages\` at the integer row ids from your view (\`[#id]\` on user messages or the
+  previous assistant message ids noted above them; never echo \`[#id]\` in your own replies).
 - Use \`current\` when a child branch should talk with the user directly for one turn, and \`detached\`
   when one or more child branches should work out of sight in parallel and report back to you here.
 - Every child branch merges back into this branch when it finishes, and you resume here with its
@@ -367,7 +373,8 @@ with no line to the user, you can only fork \`detached\` child branches (never \
 - \`fork(detached=[{id?, skills, messages, reason?}, ...])\` starts one or more detached child
   branches in parallel. Select only skill names from your child skill catalog below (and \`"search"\`
   if you hold it). Never select \`fork\`, \`merge\`, or \`detached\`.
-- Point \`messages\` at the integer \`[#id]\` row ids from your view that each child branch needs.
+- Point \`messages\` at the integer row ids from your view (\`[#id]\` on user messages or the
+  previous assistant message ids noted above them; never echo \`[#id]\` in your own replies).
 - After forking detached child branches, end your step without calling \`merge\`; you will resume
   here once they finish and merge back, so you can synthesize your final reply before this branch
   merges into its parent.

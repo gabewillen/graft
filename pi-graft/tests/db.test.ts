@@ -375,7 +375,7 @@ describe("render and validate", () => {
     expect(msgs[0].content).toHaveLength(2);
   });
 
-  it("prefixes non-harness text rows with [#row_id] when tagIds=true", () => {
+  it("prefixes non-harness user text rows with [#row_id] when tagIds=true", () => {
     const msgs = render(
       [
         row(7, "user", "text", "hello"),
@@ -385,6 +385,50 @@ describe("render and validate", () => {
     );
     expect(msgs[0].content[0]).toEqual({ type: "text", text: "[#7] hello" });
     expect(msgs[0].content[1]).toEqual({ type: "text", text: "harness note", harness: true });
+  });
+
+  it("keeps assistant turns clean and prefix-stable when tagIds=true", () => {
+    const rowsT1: RenderableRow[] = [row(1, "user", "text", "An hour, Roblox.")];
+    const rowsT2: RenderableRow[] = [
+      ...rowsT1,
+      row(2, "assistant", "text", "I set the one-hour Roblox limit."),
+      row(3, "user", "text", "Are you sure?"),
+    ];
+    const rowsT3: RenderableRow[] = [
+      ...rowsT2,
+      row(4, "assistant", "text", "Yes, checked."),
+      row(5, "assistant", "text", "It is active now."),
+      row(6, "user", "text", "Thanks!"),
+    ];
+    const m1 = render(rowsT1, true);
+    const m2 = render(rowsT2, true);
+    const m3 = render(rowsT3, true);
+
+    // Prefix immutability across turns (KV-cache contract).
+    expect(m2.slice(0, m1.length)).toEqual(m1);
+    expect(m3.slice(0, m2.length)).toEqual(m2);
+
+    // Assistant turns never carry [#id] prefixes.
+    for (const m of m3) {
+      if (m.role === "assistant") {
+        for (const b of m.content) {
+          if (b.type === "text") {
+            expect(b.text).not.toContain("[#");
+          }
+        }
+      }
+    }
+
+    // Preceding assistant text row ID(s) travel in a user-side harness block on the next user turn.
+    expect(m2[1].content).toEqual([{ type: "text", text: "I set the one-hour Roblox limit." }]);
+    expect(m2[2].content).toEqual([
+      { type: "text", text: "(harness note: previous assistant message id: #2)", harness: true },
+      { type: "text", text: "[#3] Are you sure?" },
+    ]);
+    expect(m3[4].content).toEqual([
+      { type: "text", text: "(harness note: previous assistant message ids: #4, #5)", harness: true },
+      { type: "text", text: "[#6] Thanks!" },
+    ]);
   });
 
   it("accepts a valid view", () => {
