@@ -704,4 +704,56 @@ describe("GraftAgent end-to-end harness", () => {
       }
     }
   });
+
+  it("automatically links `search` to forked branches when alwaysGrantSearch is enabled", async () => {
+    const store = new Store(":memory:");
+    const { skills, tools } = makeTestSkills();
+    let branchToolNames: Set<string> | null = null;
+
+    const provider = new FakeProvider(async (_sys, msgs, offered): Promise<ContentBlock[]> => {
+      const names = toolNames(offered);
+      if (names.has("fork")) {
+        if (lastMessageText(msgs).includes("alpha merged")) {
+          return [];
+        }
+        return [
+          {
+            type: "tool_use",
+            id: "f-auto-search",
+            name: "fork",
+            input: {
+              current: {
+                id: "alpha",
+                skills: ["notes"],
+                messages: [firstUserRowId(msgs)],
+                reason: "check notes",
+                wake: false,
+              },
+            },
+          },
+        ];
+      }
+      branchToolNames = names;
+      return [{ type: "text", text: "Branch saw search automatically." }];
+    });
+
+    const agent = new GraftAgent(store, provider, {
+      tools,
+      config: {
+        skills,
+        alwaysGrantSearch: true,
+      },
+    });
+    await agent.start();
+    try {
+      const resp = await agent.send(userMessage("check notes"));
+      expect(resp.task.status.state).toBe(a2a.COMPLETED);
+      expect(branchToolNames).not.toBeNull();
+      expect(branchToolNames!.has("search")).toBe(true);
+      expect(branchToolNames!.has("read_note")).toBe(true);
+    } finally {
+      await agent.close();
+      store.close();
+    }
+  });
 });

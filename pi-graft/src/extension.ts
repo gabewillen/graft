@@ -1,13 +1,23 @@
 /**
  * Pi Coding Agent Extension for Graft (`pi -e ./pi-graft`).
  *
- * Co-exists with Pi without altering Pi's system prompt or active tools: intercepts user prompts
- * via `pi.on("input")` (`{ action: "handled" }`) and routes them through `GraftAgent` backed by
- * Pi's live `ctx.getSystemPrompt()`, Pi's active tools (`pi.getActiveTools()`), Pi's
- * `ModelRegistry.streamSimple` (`PiModelProvider`), Pi's discovered skills, and a project-local
- * SQLite store (`<cwd>/.graft/sessions.db`).
+ * Composes natively with Pi's `AgentSession` lifecycle and ALL third-party Pi extensions
+ * (`@kky42/pi-goal`, `pi-web-access`, MCP servers, slash commands, prompt templates, `/skill:...`,
+ * and native Esc cancellation):
+ *
+ * - Registers `fork`, `stop`, and `search` as real Pi tools (`pi.registerTool`).
+ * - Injects Graft's `main` coordination instructions + progressive skill catalog into
+ *   `before_agent_start`'s `systemPromptOptions.sections.graft` without modifying Pi's prompt.
+ * - Keeps `main`'s append-only SQLite + FTS5 timeline (`rootTl`) in sync via `before_agent_start`
+ *   and `message_end`, and projects Graft's deterministic pointer-joined working view via
+ *   `pi.on("context")` (while preserving other extensions' injected custom messages).
+ * - Syncs Pi's live `ExtensionToolContext.tools` (built-ins + extension tools + MCP tools) into
+ *   Graft's `Host` and runs every `current` and `detached` branch on genuine `@stateforward/hsm.ts`
+ *   state machines (`TIMELINE` and `BACKGROUND`) with `search` always granted to branches.
  */
 
+import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
 import {
   createBashTool,
   createEditTool,
@@ -18,15 +28,16 @@ import {
   createWriteTool,
   getAgentDir,
   getMarkdownTheme,
+  type CustomMessage,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
-  type InputEventResult,
+  type ExtensionToolContext,
   type Theme,
+  type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text, type Component } from "@earendil-works/pi-tui";
-import * as a2a from "./a2a.js";
-import { GraftAgent, HarnessError, userMessage } from "./agent.js";
+import { PiGraftBridge, type SpawnedBranchSummary } from "./bridge.js";
 import {
   createPiCodingTools,
   formatBranches,
@@ -38,20 +49,26 @@ import {
   type ToolActivityEvent,
 } from "./coding.js";
 import { Store, type Skill } from "./db.js";
-import type {
-  BranchLifecycleEvent,
-  ForkContext,
-  TextDeltaEvent,
-  ThinkingDeltaEvent,
-} from "./harness.js";
 import {
-  discoverPiSkills,
-  formatSkillInvocationPrompt,
-  parseSkillInvocation,
-  type DiscoveredPiSkills,
-} from "./pi-skills.js";
-import { PiModelProvider } from "./providers.js";
-import { MIN_BRANCH_SKILLS_TO_FORK, loadSkills } from "./skills.js";
+  Host,
+  type BranchLifecycleEvent,
+  type ForkContext,
+  type TextDeltaEvent,
+  type ThinkingDeltaEvent,
+} from "./harness.js";
+import { discoverPiSkills, type DiscoveredPiSkills } from "./pi-skills.js";
+import { PiModelProvider, fromPiAssistantMessage } from "./providers.js";
+import {
+  BUILTIN,
+  CANCEL_TOOL,
+  CATALOG,
+  MIN_BRANCH_SKILLS_TO_FORK,
+  SEARCH_TOOL,
+  coexistForkTool,
+  loadSkills,
+  syncSkills,
+} from "./skills.js";
+import { byName, type ToolDefinition } from "./tools.js";
 
 /**
  * The model steps one turn of a timeline may take: none for main and a current branch (the user is
@@ -59,6 +76,21 @@ import { MIN_BRANCH_SKILLS_TO_FORK, loadSkills } from "./skills.js";
  * gives `steps`.
  */
 export const STEP_LIMIT = Number.POSITIVE_INFINITY;
+
+const GRAFT_REGISTERED_TOOLS = ["fork", "stop", "search"] as const;
+const GRAFT_OWN_TOOL_SET: ReadonlySet<string> = new Set(["fork", "stop", "search", "merge"]);
+const BUILTIN_SET: ReadonlySet<string> = new Set(BUILTIN);
+
+const BASE_FORK_TOOL_DEF: ToolDefinition =
+  CATALOG.find((s) => s.name === "fork")?.tools.find(
+    (t): t is ToolDefinition => typeof t !== "string" && t.name === "fork",
+  ) ?? {
+    name: "fork",
+    description: "Fork current or detached branches from main.",
+    inputSchema: { type: "object", properties: {} },
+  };
+
+const COEXIST_FORK_DEF = coexistForkTool(BASE_FORK_TOOL_DEF);
 
 export interface ActiveBranchInfo {
   timeline: string;
@@ -68,9 +100,13 @@ export interface ActiveBranchInfo {
   activeTool?: string;
 }
 
-export interface ActivityDetails {
-  summary: string;
-  lines: string[];
+export interface ForkToolDetails {
+  branches: SpawnedBranchSummary[];
+  currentBranchName?: string;
+  currentReply?: string;
+  joinReason?: string;
+  isError?: boolean;
+  progress?: string;
 }
 
 export function parseMinBranchSkills(raw: string | boolean | undefined): number | null {
@@ -102,7 +138,12 @@ function renderMarkdownOrText(content: string): Component {
   }
 }
 
-function contentToString(content: string | Array<{ type: string; text?: string }>): string {
+function contentToString(
+  content: string | ReadonlyArray<{ type: string; text?: string }> | undefined | null,
+): string {
+  if (!content) {
+    return "";
+  }
   if (typeof content === "string") {
     return content;
   }
@@ -112,12 +153,58 @@ function contentToString(content: string | Array<{ type: string; text?: string }
     .join("\n");
 }
 
+function stripGraftSection(prompt: string): string {
+  if (!prompt) {
+    return "";
+  }
+  return prompt.replace(/\n*<graft>[\s\S]*?<\/graft>\n*/g, "\n\n").trim();
+}
+
+function customMessageKey(msg: Pick<CustomMessage, "customType" | "content" | "timestamp">): string {
+  return `${msg.customType}:${msg.timestamp ?? 0}:${contentToString(msg.content)}`;
+}
+
+function isInternalGraftCustomType(customType: string | undefined): boolean {
+  return typeof customType === "string" && customType.startsWith("graft-");
+}
+
+function formatForkCallSummary(args: Record<string, unknown> | undefined): string {
+  if (!args || typeof args !== "object") {
+    return "fork";
+  }
+  const parts: string[] = [];
+  const cur = args.current as Record<string, unknown> | undefined;
+  if (cur && typeof cur === "object") {
+    const id = typeof cur.id === "string" && cur.id ? cur.id : "current";
+    const skills = Array.isArray(cur.skills) && cur.skills.length > 0 ? ` [${cur.skills.join(", ")}]` : "";
+    const reason =
+      typeof cur.reason === "string" && cur.reason.trim()
+        ? ` — ${cur.reason.replace(/\s+/g, " ").trim().slice(0, 72)}`
+        : "";
+    parts.push(`current:${id}${skills}${reason}`);
+  }
+  const det = args.detached;
+  if (Array.isArray(det) && det.length > 0) {
+    const labels = det.map((entry, idx) => {
+      if (entry && typeof entry === "object") {
+        const e = entry as Record<string, unknown>;
+        const id = typeof e.id === "string" && e.id ? e.id : `detached[${idx}]`;
+        const skills = Array.isArray(e.skills) && e.skills.length > 0 ? `[${e.skills.join(",")}]` : "";
+        return `${id}${skills}`;
+      }
+      return `detached[${idx}]`;
+    });
+    parts.push(`detached: ${labels.join(", ")}`);
+  }
+  return parts.length > 0 ? `fork ${parts.join(" | ")}` : "fork";
+}
+
 export default function graftExtension(pi: ExtensionAPI): void {
   // ------------------------------------------------------------------ CLI flags
   pi.registerFlag("no-graft", {
     type: "boolean",
     default: false,
-    description: "Start Pi with Graft takeover disabled (toggle later with /graft on)",
+    description: "Start Pi with Graft disabled (toggle later with /graft on)",
   });
   pi.registerFlag("graft-db", {
     type: "string",
@@ -132,42 +219,23 @@ export default function graftExtension(pi: ExtensionAPI): void {
     description: "Minimum child skills required for a branch to gain fork ('2', 'none', etc.)",
   });
 
-  // ------------------------------------------------------------------ Custom message renderers
-  pi.registerMessageRenderer("graft-user", (message, _options, theme: Theme) => {
-    const text = contentToString(message.content);
-    return new Text(theme.fg("accent", "› ") + text, 1, 0);
-  });
-
-  pi.registerMessageRenderer("graft-reply", (message) => {
-    const text = contentToString(message.content);
-    return renderMarkdownOrText(text);
-  });
-
+  // ------------------------------------------------------------------ Custom message renderer
   pi.registerMessageRenderer("graft-info", (message) => {
     const text = contentToString(message.content);
     return renderMarkdownOrText(text);
-  });
-
-  pi.registerMessageRenderer<ActivityDetails>("graft-activity", (message, options, theme: Theme) => {
-    const details = message.details;
-    const summary = details?.summary || contentToString(message.content);
-    if (!options.expanded) {
-      const hint = options.keyHint ? ` (${options.keyHint("expandTools", "expand")})` : "";
-      return new Text(theme.fg("muted", `↳ ${summary}${hint}`), 1, 0);
-    }
-    const lines = details?.lines?.length ? details.lines : [summary];
-    return new Text(lines.map((l) => theme.fg("muted", `  ${l}`)).join("\n"), 1, 0);
   });
 
   // ------------------------------------------------------------------ Session state
   let enabled = true;
   let store: Store | null = null;
   let provider: PiModelProvider | null = null;
-  let agent: GraftAgent | null = null;
+  let host: Host | null = null;
+  let bridge: PiGraftBridge | null = null;
   let currentCtx: ExtensionContext | null = null;
   let dbPath = "";
   let sessionId = "default";
-  let unsubTerminalInput: (() => void) | null = null;
+  let baseSystemPrompt = "";
+
   let discoveredPiSkills: DiscoveredPiSkills = {
     catalogSkills: [],
     modelInvocable: [],
@@ -176,15 +244,14 @@ export default function graftExtension(pi: ExtensionAPI): void {
     skippedReserved: [],
   };
   let extraDirSkills: Skill[] = [];
-  let activeToolNames: string[] = [];
+  let activeWorkspaceTools: string[] = [];
 
-  let foregroundBusy = false;
-  let activeTaskId: string | null = null;
-  let openTaskId: string | null = null;
+  let currentBranchBusy = false;
   let liveText = "";
   let liveThinking = "";
   let liveStep = 0;
-  let liveLabel = "main";
+  let liveLabel = "branch";
+  let activeForkUpdate: ((text: string) => void) | null = null;
   let recentTools: Array<{
     id: string;
     summary: string;
@@ -192,9 +259,33 @@ export default function graftExtension(pi: ExtensionAPI): void {
     durationMs?: number;
   }> = [];
   const activeBranches = new Map<string, ActiveBranchInfo>();
-  const seenMessageIds = new Set<string>();
-  const watchingTaskIds = new Set<string>();
-  let activityBuffer: string[] = [];
+
+  // Message sync & sibling-tool tracking
+  const recordedMessages = new WeakSet<object>();
+  const recordedCustomKeys = new Set<string>();
+  let lastRecordedUserPrompt: string | null = null;
+  let lastAssistantToolCalls: { ids: Set<string>; hasFork: boolean } | null = null;
+  const blockedBesideForkIds = new Set<string>();
+
+  // ------------------------------------------------------------------ Active tool toggle helper
+  function syncActiveGraftTools(enable: boolean): void {
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") {
+      return;
+    }
+    const current = pi.getActiveTools();
+    if (enable) {
+      const next = [...current];
+      for (const name of GRAFT_REGISTERED_TOOLS) {
+        if (!next.includes(name)) {
+          next.push(name);
+        }
+      }
+      pi.setActiveTools(next);
+    } else {
+      const next = current.filter((name) => !GRAFT_OWN_TOOL_SET.has(name));
+      pi.setActiveTools(next);
+    }
+  }
 
   // ------------------------------------------------------------------ UI helpers
   function updateStatus(ctx?: ExtensionContext | null): void {
@@ -208,7 +299,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
     const detachedCount = [...activeBranches.values()].filter((b) => b.mode === "detached").length;
     const currentBranch = [...activeBranches.values()].find((b) => b.mode === "current");
-    if (foregroundBusy) {
+    if (currentBranchBusy) {
       const parts = [currentBranch ? `branch:${currentBranch.name}` : "running"];
       if (detachedCount > 0) {
         parts.push(`${detachedCount} detached`);
@@ -282,21 +373,12 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
   }
 
-  function updateLiveWidget(ctx?: ExtensionContext | null): void {
-    const target = ctx ?? currentCtx;
-    if (!target) {
-      return;
-    }
-    if (!enabled || (!foregroundBusy && !liveText)) {
-      target.ui.setWidget("graft-live", undefined);
-      return;
-    }
+  function buildLiveLines(): string[] {
     const stepPart = liveStep > 0 ? ` · step ${liveStep}` : "";
-    const header = `[graft:${liveLabel}${stepPart}]${activeTaskId ? " (Esc to cancel)" : ""}`;
+    const header = `[graft:${liveLabel}${stepPart}] (Esc to cancel)`;
     if (liveText.trim()) {
       const tail = liveText.split("\n").slice(-16);
-      target.ui.setWidget("graft-live", [header, ...tail], { placement: "aboveEditor" });
-      return;
+      return [header, ...tail];
     }
     const lines: string[] = [header];
     const thinkingLines = formatThinkingExcerpt(liveThinking);
@@ -314,7 +396,21 @@ export default function graftExtension(pi: ExtensionAPI): void {
         lines.push(`  ${mark} ${t.summary}${dur}`);
       }
     }
+    return lines;
+  }
+
+  function updateLiveWidget(ctx?: ExtensionContext | null): void {
+    const target = ctx ?? currentCtx;
+    if (!target) {
+      return;
+    }
+    if (!enabled || (!currentBranchBusy && !liveText)) {
+      target.ui.setWidget("graft-live", undefined);
+      return;
+    }
+    const lines = buildLiveLines();
     target.ui.setWidget("graft-live", lines, { placement: "aboveEditor" });
+    activeForkUpdate?.(lines.join("\n"));
   }
 
   function clearLiveWidget(ctx?: ExtensionContext | null): void {
@@ -324,27 +420,6 @@ export default function graftExtension(pi: ExtensionAPI): void {
     recentTools = [];
     const target = ctx ?? currentCtx;
     target?.ui.setWidget("graft-live", undefined);
-  }
-
-  function flushActivity(): void {
-    if (activityBuffer.length === 0) {
-      return;
-    }
-    const lines = [...activityBuffer];
-    activityBuffer = [];
-    const summary =
-      lines.length === 1
-        ? lines[0]
-        : `${lines[0]} (+${lines.length - 1} more branch/tool event${lines.length - 1 === 1 ? "" : "s"})`;
-    pi.sendMessage<ActivityDetails>(
-      {
-        customType: "graft-activity",
-        content: summary,
-        display: true,
-        details: { summary, lines },
-      },
-      { triggerTurn: false },
-    );
   }
 
   function postInfo(markdown: string): void {
@@ -358,32 +433,15 @@ export default function graftExtension(pi: ExtensionAPI): void {
     );
   }
 
-  function postReply(text: string, taskId?: string): void {
-    if (!text) {
-      return;
-    }
-    flushActivity();
-    pi.sendMessage(
-      {
-        customType: "graft-reply",
-        content: text,
-        display: true,
-        details: taskId ? { taskId } : undefined,
-      },
-      { triggerTurn: false },
-    );
-  }
-
   // ------------------------------------------------------------------ Observers
   function onToolEvent(ev: ToolActivityEvent): void {
     const branchInfo = activeBranches.get(ev.branch);
     const isDetached = branchInfo?.mode === "detached";
-    const label = ev.branchName || (ev.branch === agent?.rootTimeline ? "main" : ev.branch);
     if (ev.phase === "start") {
       if (branchInfo) {
         branchInfo.activeTool = ev.summary;
       }
-      if (!isDetached) {
+      if (!isDetached && currentBranchBusy) {
         recordRecentTool("start", ev.toolUseId, ev.summary);
         updateLiveWidget();
       }
@@ -392,10 +450,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
       if (branchInfo && branchInfo.activeTool === ev.summary) {
         branchInfo.activeTool = undefined;
       }
-      const statusMark = ev.isError ? "err" : "ok";
-      const dur = ev.durationMs !== undefined ? ` (${ev.durationMs}ms)` : "";
-      activityBuffer.push(`[${label}] ${ev.summary} -> ${statusMark}${dur}`);
-      if (!isDetached) {
+      if (!isDetached && currentBranchBusy) {
         recordRecentTool("end", ev.toolUseId, ev.summary, ev.isError, ev.durationMs);
         updateLiveWidget();
       }
@@ -404,19 +459,19 @@ export default function graftExtension(pi: ExtensionAPI): void {
   }
 
   function onTextDelta(ev: TextDeltaEvent): void {
-    if (ev.kind === "background") {
+    if (ev.kind === "background" || !currentBranchBusy) {
       return;
     }
-    liveLabel = ev.branchName || (ev.kind === "original" ? "main" : ev.timeline);
+    liveLabel = ev.branchName || ev.timeline;
     liveText += ev.delta;
     updateLiveWidget();
   }
 
   function onThinkingDelta(ev: ThinkingDeltaEvent): void {
-    if (ev.kind === "background") {
+    if (ev.kind === "background" || !currentBranchBusy) {
       return;
     }
-    liveLabel = ev.branchName || (ev.kind === "original" ? "main" : ev.timeline);
+    liveLabel = ev.branchName || ev.timeline;
     liveThinking += ev.delta;
     updateLiveWidget();
   }
@@ -425,31 +480,21 @@ export default function graftExtension(pi: ExtensionAPI): void {
     if (ev.type === "fork_committed" && ev.timeline) {
       const mode: "current" | "detached" = ev.focus ? "current" : "detached";
       const name = ev.branchName || ev.timeline;
-      const skills = ev.skills ?? [];
+      const skills = (ev.skills ?? []).filter((s) => s !== "search");
       activeBranches.set(ev.timeline, {
         timeline: ev.timeline,
         name,
         mode,
         skills,
       });
-      const modeDesc = skills.length > 0 ? `${mode}: ${skills.join(", ")}` : mode;
-      activityBuffer.push(`fork -> ${name} (${modeDesc})`);
-      flushActivity();
       updateBranchWidget();
       updateStatus();
     } else if (ev.type === "branch_joined" && ev.timeline) {
-      const existing = activeBranches.get(ev.timeline);
-      const name = ev.branchName || existing?.name || ev.timeline;
       activeBranches.delete(ev.timeline);
-      activityBuffer.push(`merge <- ${name} (${ev.reason ?? "done"})`);
-      flushActivity();
       updateBranchWidget();
       updateStatus();
-    } else if (ev.type === "model_call_start" && ev.kind !== "background") {
-      if (activityBuffer.length > 0) {
-        flushActivity();
-      }
-      liveLabel = ev.branchName || (ev.kind === "original" ? "main" : ev.timeline || "main");
+    } else if (ev.type === "model_call_start" && ev.kind !== "background" && currentBranchBusy) {
+      liveLabel = ev.branchName || ev.timeline || "branch";
       liveStep = typeof ev.step === "number" && ev.step > 0 ? ev.step : liveStep + 1;
       liveText = "";
       liveThinking = "";
@@ -457,13 +502,12 @@ export default function graftExtension(pi: ExtensionAPI): void {
     } else if (ev.type === "tool_activity" && ev.timeline && ev.phase && ev.summary) {
       const branchInfo = activeBranches.get(ev.timeline);
       const isDetached = ev.kind === "background" || branchInfo?.mode === "detached";
-      const label = ev.branchName || (ev.kind === "original" ? "main" : ev.timeline);
       const toolId = `${ev.timeline}:${ev.tool ?? "tool"}:${ev.summary}`;
       if (ev.phase === "start") {
         if (branchInfo) {
           branchInfo.activeTool = ev.summary;
         }
-        if (!isDetached) {
+        if (!isDetached && currentBranchBusy) {
           recordRecentTool("start", toolId, ev.summary);
           updateLiveWidget();
         }
@@ -472,10 +516,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
         if (branchInfo && branchInfo.activeTool === ev.summary) {
           branchInfo.activeTool = undefined;
         }
-        const statusMark = ev.isError ? "err" : "ok";
-        const dur = ev.durationMs !== undefined ? ` (${ev.durationMs}ms)` : "";
-        activityBuffer.push(`[${label}] ${ev.summary} -> ${statusMark}${dur}`);
-        if (!isDetached) {
+        if (!isDetached && currentBranchBusy) {
           recordRecentTool("end", toolId, ev.summary, ev.isError, ev.durationMs);
           updateLiveWidget();
         }
@@ -488,99 +529,22 @@ export default function graftExtension(pi: ExtensionAPI): void {
     return null;
   }
 
-  // ------------------------------------------------------------------ Background task watcher
-  function ensureBackgroundWatcher(taskId: string, ctx: ExtensionContext): void {
-    if (!agent || watchingTaskIds.has(taskId)) {
-      return;
-    }
-    const activeAgent = agent;
-    watchingTaskIds.add(taskId);
-
-    void (async () => {
-      try {
-        for await (const ev of activeAgent.subscribe({ id: taskId })) {
-          if (ev.task) {
-            for (const m of ev.task.history) {
-              if (m.role === a2a.ROLE_AGENT && !seenMessageIds.has(m.messageId)) {
-                seenMessageIds.add(m.messageId);
-                if (m.text) {
-                  postReply(m.text, taskId);
-                }
-              }
-            }
-            continue;
-          }
-          const upd = ev.statusUpdate;
-          if (!upd) {
-            continue;
-          }
-          const msg = upd.status.message;
-          if (msg && msg.role === a2a.ROLE_AGENT && !seenMessageIds.has(msg.messageId)) {
-            seenMessageIds.add(msg.messageId);
-            if (!foregroundBusy) {
-              clearLiveWidget(ctx);
-            }
-            if (msg.text) {
-              postReply(msg.text, taskId);
-            }
-          }
-          if (a2a.TERMINAL.has(upd.status.state)) {
-            if (openTaskId === taskId) {
-              openTaskId = null;
-            }
-            if (activeTaskId === taskId) {
-              activeTaskId = null;
-            }
-            clearLiveWidget(ctx);
-            flushActivity();
-            updateBranchWidget(ctx);
-            updateStatus(ctx);
-            break;
-          }
-        }
-      } catch (err) {
-        if (err instanceof HarnessError) {
-          postReply(err.message, taskId);
-        }
-        // UnsupportedOperation when agent closes or task already terminal is expected.
-      } finally {
-        watchingTaskIds.delete(taskId);
-        if (openTaskId === taskId) {
-          try {
-            const t = activeAgent.getTask({ id: taskId });
-            if (a2a.TERMINAL.has(t.status.state)) {
-              openTaskId = null;
-            }
-          } catch {
-            openTaskId = null;
-          }
-        }
-        if (!foregroundBusy) {
-          clearLiveWidget(ctx);
-        }
-        updateBranchWidget(ctx);
-        updateStatus(ctx);
-      }
-    })();
-  }
-
   // ------------------------------------------------------------------ Cleanup
   async function teardown(): Promise<void> {
-    if (unsubTerminalInput) {
-      unsubTerminalInput();
-      unsubTerminalInput = null;
-    }
-    const prevAgent = agent;
+    const prevBridge = bridge;
     const prevStore = store;
-    agent = null;
+    bridge = null;
+    host = null;
     store = null;
     provider = null;
-    foregroundBusy = false;
-    activeTaskId = null;
-    openTaskId = null;
+    baseSystemPrompt = "";
+    currentBranchBusy = false;
+    activeForkUpdate = null;
     activeBranches.clear();
-    watchingTaskIds.clear();
-    activityBuffer = [];
+    recordedCustomKeys.clear();
+    lastRecordedUserPrompt = null;
+    lastAssistantToolCalls = null;
+    blockedBesideForkIds.clear();
     discoveredPiSkills = {
       catalogSkills: [],
       modelInvocable: [],
@@ -589,14 +553,14 @@ export default function graftExtension(pi: ExtensionAPI): void {
       skippedReserved: [],
     };
     extraDirSkills = [];
-    activeToolNames = [];
+    activeWorkspaceTools = [];
     clearLiveWidget();
     updateBranchWidget();
     currentCtx?.ui.setStatus("graft", undefined);
 
-    if (prevAgent) {
+    if (prevBridge) {
       try {
-        await prevAgent.close();
+        await prevBridge.close();
       } catch {
         // best-effort shutdown
       }
@@ -609,6 +573,195 @@ export default function graftExtension(pi: ExtensionAPI): void {
       }
     }
   }
+
+  // ------------------------------------------------------------------ Registered Pi Tools
+  pi.registerTool<Record<string, unknown>, ForkToolDetails>({
+    name: "fork",
+    label: "Fork",
+    description: COEXIST_FORK_DEF.description,
+    parameters: COEXIST_FORK_DEF.inputSchema,
+    executionMode: "sequential",
+    execute: async (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      onUpdate,
+      ctx: ExtensionToolContext,
+    ): Promise<AgentToolResult<ForkToolDetails>> => {
+      currentCtx = ctx;
+      if (!enabled || !bridge || !provider) {
+        return {
+          content: [{ type: "text", text: "Graft is currently disabled." }],
+          details: { branches: [], isError: true },
+          isError: true,
+        };
+      }
+      if (ctx.model && provider.activeModel !== ctx.model) {
+        provider.setModel(ctx.model);
+      }
+      if (ctx.thinkingLevel !== undefined) {
+        provider.setThinkingLevel(ctx.thinkingLevel);
+      }
+
+      // Refresh base system prompt (with all other extensions' final sections, minus <graft>)
+      // and live runtime tools (built-ins + extension tools like web_search + MCP tools).
+      if (typeof ctx.getSystemPrompt === "function") {
+        const livePrompt = stripGraftSection(ctx.getSystemPrompt());
+        if (livePrompt) {
+          baseSystemPrompt = livePrompt;
+        }
+      }
+      if (Array.isArray(ctx.tools) && ctx.tools.length > 0) {
+        activeWorkspaceTools = bridge.syncRuntimeTools(ctx.tools, ctx.cwd, onToolEvent);
+      }
+
+      const hasCurrent =
+        params !== null &&
+        typeof params === "object" &&
+        params.current !== undefined &&
+        params.current !== null;
+
+      if (hasCurrent) {
+        currentBranchBusy = true;
+        liveLabel =
+          typeof (params.current as Record<string, unknown>).id === "string"
+            ? ((params.current as Record<string, unknown>).id as string)
+            : "current";
+        liveText = "";
+        liveThinking = "";
+        liveStep = 0;
+        recentTools = [];
+        activeForkUpdate = onUpdate
+          ? (progressText: string) => {
+              onUpdate({
+                content: [{ type: "text", text: progressText }],
+                details: { branches: [], progress: progressText },
+              });
+            }
+          : null;
+        updateLiveWidget(ctx);
+        updateStatus(ctx);
+      }
+
+      try {
+        const res = await bridge.executePiFork(toolCallId, params, signal, (progress) => {
+          onUpdate?.({
+            content: [{ type: "text", text: progress }],
+            details: { branches: [], progress },
+          });
+        });
+
+        const details: ForkToolDetails = {
+          branches: res.branches,
+          currentBranchName: res.currentBranchName,
+          currentReply: res.currentReply,
+          joinReason: res.joinReason,
+          isError: res.isError,
+        };
+        return {
+          content: [{ type: "text", text: res.text }],
+          details,
+          isError: res.isError,
+          ...(res.terminate ? { terminate: true } : {}),
+        };
+      } finally {
+        currentBranchBusy = false;
+        activeForkUpdate = null;
+        clearLiveWidget(ctx);
+        updateBranchWidget(ctx);
+        updateStatus(ctx);
+      }
+    },
+    renderCall: (args, theme: Theme) => {
+      return new Text(theme.fg("accent", formatForkCallSummary(args)), 1, 0);
+    },
+    renderResult: (
+      result: AgentToolResult<ForkToolDetails>,
+      options: ToolRenderResultOptions,
+      theme: Theme,
+    ) => {
+      const text = contentToString(result.content);
+      if (options.isPartial) {
+        return new Text(theme.fg("muted", text || "Running branch…"), 1, 0);
+      }
+      if (result.isError) {
+        return new Text(theme.fg("error", text), 1, 0);
+      }
+      const details = result.details;
+      if (details?.currentReply) {
+        const header = details.currentBranchName
+          ? `**Branch \`${details.currentBranchName}\` merged** (${details.joinReason ?? "done"}):\n\n`
+          : "";
+        return renderMarkdownOrText(`${header}${details.currentReply}`);
+      }
+      return new Text(theme.fg("muted", text), 1, 0);
+    },
+  });
+
+  pi.registerTool<Record<string, unknown>, { isError?: boolean }>({
+    name: "stop",
+    label: "Stop",
+    description: CANCEL_TOOL.description,
+    parameters: CANCEL_TOOL.inputSchema,
+    executionMode: "sequential",
+    execute: async (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      _signal,
+      _onUpdate,
+      ctx: ExtensionToolContext,
+    ) => {
+      currentCtx = ctx;
+      if (!enabled || !bridge) {
+        return {
+          content: [{ type: "text", text: "Graft is currently disabled." }],
+          details: { isError: true },
+          isError: true,
+        };
+      }
+      const res = await bridge.executePiStop(toolCallId, params);
+      updateBranchWidget(ctx);
+      updateStatus(ctx);
+      return {
+        content: [{ type: "text", text: res.text }],
+        details: { isError: res.isError },
+        isError: res.isError,
+      };
+    },
+  });
+
+  pi.registerTool<Record<string, unknown>, { query?: string; isError?: boolean }>({
+    name: "search",
+    label: "Search",
+    description: SEARCH_TOOL.description,
+    parameters: SEARCH_TOOL.inputSchema,
+    executionMode: "parallel",
+    execute: async (
+      toolCallId: string,
+      params: Record<string, unknown>,
+      _signal,
+      _onUpdate,
+      ctx: ExtensionToolContext,
+    ) => {
+      currentCtx = ctx;
+      if (!enabled || !bridge) {
+        return {
+          content: [{ type: "text", text: "Graft is currently disabled." }],
+          details: { isError: true },
+          isError: true,
+        };
+      }
+      const res = bridge.executePiSearch(toolCallId, params);
+      return {
+        content: [{ type: "text", text: res.text }],
+        details: {
+          query: typeof params?.query === "string" ? params.query : undefined,
+          isError: res.isError,
+        },
+        isError: res.isError,
+      };
+    },
+  });
 
   // ------------------------------------------------------------------ Lifecycle events
   pi.on("session_start", async (_event, ctx) => {
@@ -635,9 +788,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
       sessionId,
     });
 
-    const piActiveTools =
+    const rawActiveTools =
       typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
-    const tools = createPiCodingTools(
+    const initialWorkspaceToolNames = rawActiveTools?.filter((t) => !GRAFT_OWN_TOOL_SET.has(t));
+    const initialTools = createPiCodingTools(
       ctx.cwd,
       {
         createReadTool,
@@ -649,9 +803,9 @@ export default function graftExtension(pi: ExtensionAPI): void {
         createBashTool,
       },
       onToolEvent,
-      piActiveTools,
+      initialWorkspaceToolNames,
     );
-    activeToolNames = tools.map((t) => t.name);
+    activeWorkspaceTools = initialTools.map((t) => t.name);
 
     const agentDir = getAgentDir();
     const isProjectTrusted =
@@ -665,7 +819,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
       isProjectTrusted,
       settings,
       commands,
-      registeredTools: activeToolNames,
+      registeredTools: activeWorkspaceTools,
     });
 
     const seenSkillNames = new Set<string>(
@@ -681,51 +835,289 @@ export default function graftExtension(pi: ExtensionAPI): void {
         })
       : [];
 
-    const skills: Skill[] = [
-      ...discoveredPiSkills.catalogSkills,
-      ...extraDirSkills,
-    ];
+    const skills: Skill[] = [...discoveredPiSkills.catalogSkills, ...extraDirSkills];
+    const toolDefs: Record<string, ToolDefinition> = {};
+    for (const [name, t] of Object.entries(byName(initialTools))) {
+      toolDefs[name] = t.definition();
+    }
+    const syncedNames = syncSkills(store, toolDefs, skills);
+    const catalogSkills = syncedNames.filter((n) => !BUILTIN_SET.has(n));
 
-    agent = new GraftAgent(store, provider, {
-      tools,
-      config: {
-        persona: () => {
-          const liveCtx = currentCtx ?? ctx;
-          return typeof liveCtx.getSystemPrompt === "function"
-            ? liveCtx.getSystemPrompt()
+    baseSystemPrompt =
+      typeof ctx.getSystemPrompt === "function" ? stripGraftSection(ctx.getSystemPrompt()) : "";
+
+    host = new Host({
+      store,
+      provider,
+      tools: initialTools,
+      baseTools: activeWorkspaceTools,
+      allowEmptySkills: true,
+      alwaysGrantSearch: true,
+      catalogSkills,
+      maxSteps: STEP_LIMIT,
+      persona: () => baseSystemPrompt,
+      seeder: null,
+      beforeFork: observeFork,
+      minBranchSkillsToFork: minSkills,
+      sessionId,
+      cwd: ctx.cwd,
+      onTextDelta,
+      onThinkingDelta,
+      onBranchEvent,
+    });
+
+    const existing = store.session(sessionId);
+    const rootTimeline =
+      existing?.root_timeline ?? (sessionId === "default" ? "o" : `${sessionId}:o`);
+    const contextId = existing?.context_id ?? store.contextId(sessionId) ?? `pi:${sessionId}`;
+
+    bridge = new PiGraftBridge({
+      host,
+      rootTimeline,
+      contextId,
+      onDetachedJoined: (info) => {
+        if (!enabled) {
+          return;
+        }
+        const stillPart =
+          info.stillRunning.length > 0
+            ? ` Still running: ${info.stillRunning.join(", ")}.`
             : "";
-        },
-        baseTools: activeToolNames,
-        allowEmptySkills: true,
-        skills,
-        maxSteps: STEP_LIMIT,
-        seeder: null,
-        beforeFork: observeFork,
-        minBranchSkillsToFork: minSkills,
-        sessionId,
-        cwd: ctx.cwd,
-        onTextDelta,
-        onThinkingDelta,
-        onBranchEvent,
+        pi.sendMessage(
+          {
+            customType: "graft-merge",
+            content: `Detached branch ${info.branchName} merged (${info.reason}).${stillPart}`,
+            display: false,
+            details: info,
+          },
+          { triggerTurn: true, deliverAs: "followUp" },
+        );
       },
     });
-    await agent.start();
+    await bridge.start();
 
-    if (ctx.hasUI && typeof ctx.ui.onTerminalInput === "function") {
-      unsubTerminalInput = ctx.ui.onTerminalInput((data: string) => {
-        if (data === "\x1b" && enabled && agent && (foregroundBusy || activeTaskId)) {
-          const targetId = activeTaskId ?? openTaskId;
-          if (targetId) {
-            ctx.ui.notify("Cancelling active Graft task…", "warning");
-            void agent.cancelTask({ id: targetId }).catch(() => {});
-            return { consume: true };
-          }
-        }
-        return undefined;
-      });
+    if (!enabled) {
+      syncActiveGraftTools(false);
     }
 
     updateStatus(ctx);
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    currentCtx = ctx;
+    if (!enabled || !bridge || !provider) {
+      return;
+    }
+    if (ctx.model && provider.activeModel !== ctx.model) {
+      provider.setModel(ctx.model);
+    }
+    if (ctx.thinkingLevel !== undefined) {
+      provider.setThinkingLevel(ctx.thinkingLevel);
+    }
+
+    const cleanPrompt = stripGraftSection(
+      event.systemPrompt || (typeof ctx.getSystemPrompt === "function" ? ctx.getSystemPrompt() : ""),
+    );
+    if (cleanPrompt) {
+      baseSystemPrompt = cleanPrompt;
+    }
+
+    bridge.ensureViewClosed(false);
+
+    if (event.messageType === "user") {
+      const text = (event.prompt ?? "").trim();
+      if (text) {
+        bridge.recordUserMessage(text);
+        store?.setSessionTitle(sessionId, text);
+        lastRecordedUserPrompt = text;
+      }
+    } else if (event.messageType === "custom") {
+      recordedMessages.add(event.message);
+      recordedCustomKeys.add(customMessageKey(event.message));
+      if (!isInternalGraftCustomType(event.message.customType)) {
+        const text = contentToString(event.message.content).trim();
+        if (text) {
+          bridge.recordUserMessage(text);
+          store?.setSessionTitle(sessionId, text);
+        }
+      }
+    }
+
+    if (event.systemPromptOptions) {
+      event.systemPromptOptions.sections ??= {};
+      event.systemPromptOptions.sections.graft = bridge.graftMainSection();
+    }
+  });
+
+  pi.on("context", (event, ctx) => {
+    currentCtx = ctx;
+    if (!enabled || !bridge || !store) {
+      return;
+    }
+    if (store.workingView(bridge.rootTimeline).length === 0) {
+      return;
+    }
+
+    const messages: AgentMessage[] = bridge.renderMainContext(
+      ctx.model ?? provider?.activeModel,
+    );
+
+    // Preserve any trailing custom messages injected by other extensions (e.g. `pi-goal`
+    // reminders returned from `before_agent_start`) that are not already represented in SQLite.
+    const incoming = event.messages ?? [];
+    let lastNonTrailingIdx = -1;
+    for (let i = incoming.length - 1; i >= 0; i--) {
+      const role = (incoming[i] as { role?: string })?.role;
+      if (role === "assistant" || role === "toolResult") {
+        lastNonTrailingIdx = i;
+        break;
+      }
+    }
+    for (let i = lastNonTrailingIdx + 1; i < incoming.length; i++) {
+      const msg = incoming[i] as unknown as CustomMessage;
+      if (msg?.role !== "custom") {
+        continue;
+      }
+      if (isInternalGraftCustomType(msg.customType)) {
+        continue;
+      }
+      if (recordedMessages.has(msg) || recordedCustomKeys.has(customMessageKey(msg))) {
+        continue;
+      }
+      messages.push(msg as unknown as AgentMessage);
+    }
+
+    return { messages };
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    currentCtx = ctx;
+    if (!enabled || !bridge) {
+      return;
+    }
+    const msg = event.message as unknown as Record<string, unknown> | undefined;
+    if (!msg || typeof msg !== "object") {
+      return;
+    }
+    if (recordedMessages.has(msg)) {
+      return;
+    }
+    recordedMessages.add(msg);
+
+    const role = msg.role;
+    if (role === "user") {
+      const text = contentToString(msg.content as any).trim();
+      if (lastRecordedUserPrompt !== null && text === lastRecordedUserPrompt) {
+        lastRecordedUserPrompt = null;
+        return;
+      }
+      if (text) {
+        bridge.recordUserMessage(text);
+        store?.setSessionTitle(sessionId, text);
+      }
+      return;
+    }
+
+    if (role === "assistant") {
+      const assistantMsg = msg as unknown as AssistantMessage;
+      const toolCalls = (assistantMsg.content ?? []).filter(
+        (b): b is ToolCall => b.type === "toolCall",
+      );
+      lastAssistantToolCalls =
+        toolCalls.length > 0
+          ? {
+              ids: new Set(toolCalls.map((tc) => tc.id)),
+              hasFork: toolCalls.some((tc) => tc.name === "fork"),
+            }
+          : null;
+      const blocks = fromPiAssistantMessage(assistantMsg);
+      if (blocks.length > 0) {
+        bridge.recordAssistantMessage(blocks);
+      }
+      return;
+    }
+
+    if (role === "toolResult") {
+      const toolCallId = String(msg.toolCallId ?? "");
+      const toolName = typeof msg.toolName === "string" ? msg.toolName : undefined;
+      if (!toolCallId || bridge.isToolCallHandled(toolCallId)) {
+        blockedBesideForkIds.delete(toolCallId);
+        return;
+      }
+      const isBlockedBesideFork = blockedBesideForkIds.delete(toolCallId);
+      const text = contentToString(msg.content as any);
+      bridge.recordToolResult(
+        { id: toolCallId, name: toolName },
+        text,
+        Boolean(msg.isError),
+        isBlockedBesideFork ? "not_run" : "ran",
+      );
+    }
+  });
+
+  pi.on("tool_call", (event, ctx) => {
+    currentCtx = ctx;
+    if (!enabled || !bridge || event.parentToolCallId) {
+      return;
+    }
+    if (event.toolName === "fork" || event.toolName === "stop") {
+      return;
+    }
+
+    let hasForkInTurn = false;
+    if (lastAssistantToolCalls && lastAssistantToolCalls.ids.has(event.toolCallId)) {
+      hasForkInTurn = lastAssistantToolCalls.hasFork;
+    } else if (typeof ctx.sessionManager?.getBranch === "function") {
+      const entries = ctx.sessionManager.getBranch();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.type === "message") {
+          const m = (entry as { message?: AssistantMessage }).message;
+          if (m?.role === "assistant") {
+            const calls = (m.content ?? []).filter((b): b is ToolCall => b.type === "toolCall");
+            if (calls.some((c) => c.id === event.toolCallId) && calls.some((c) => c.name === "fork")) {
+              hasForkInTurn = true;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (hasForkInTurn) {
+      blockedBesideForkIds.add(event.toolCallId);
+      return { block: true, reason: "not executed: call fork on its own" };
+    }
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    currentCtx = ctx;
+    if (bridge) {
+      bridge.ensureViewClosed(false);
+    }
+    currentBranchBusy = false;
+    activeForkUpdate = null;
+    clearLiveWidget(ctx);
+    updateBranchWidget(ctx);
+    updateStatus(ctx);
+  });
+
+  pi.on("agent_settled", (event, ctx) => {
+    currentCtx = ctx;
+    if (bridge) {
+      bridge.ensureViewClosed(!event.aborted);
+    }
+    currentBranchBusy = false;
+    activeForkUpdate = null;
+    clearLiveWidget(ctx);
+    updateBranchWidget(ctx);
+    updateStatus(ctx);
+  });
+
+  pi.on("session_before_compact", () => {
+    if (enabled) {
+      return { cancel: true };
+    }
   });
 
   pi.on("model_select", (event) => {
@@ -740,150 +1132,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     await teardown();
   });
 
-  // ------------------------------------------------------------------ Option B input interception
-  pi.on("input", async (event, ctx): Promise<InputEventResult> => {
-    currentCtx = ctx;
-    if (!enabled || event.source === "extension") {
-      return { action: "continue" };
-    }
-    const text = event.text.trim();
-    if (!text) {
-      return { action: "continue" };
-    }
-    let promptText = text;
-    if (text.startsWith("/")) {
-      const skillInv = parseSkillInvocation(text);
-      if (!skillInv) {
-        return { action: "continue" };
-      }
-      const record = discoveredPiSkills.allByName.get(skillInv.name);
-      if (!record) {
-        return { action: "continue" };
-      }
-      promptText = formatSkillInvocationPrompt(record, skillInv.args);
-    }
-    if (!agent || !provider) {
-      ctx.ui.notify("Graft session is not initialized yet.", "warning");
-      return { action: "continue" };
-    }
-    if (ctx.model && provider.activeModel !== ctx.model) {
-      provider.setModel(ctx.model);
-    }
-
-    // Echo the user's message into Pi's chat transcript because returning "handled" suppresses Pi's own loop.
-    pi.sendMessage(
-      {
-        customType: "graft-user",
-        content: text,
-        display: true,
-      },
-      { triggerTurn: false },
-    );
-
-    const followUpTaskId = openTaskId;
-    foregroundBusy = true;
-    activeTaskId = followUpTaskId;
-    liveLabel = "main";
-    liveText = "";
-    liveThinking = "";
-    liveStep = 0;
-    recentTools = [];
-    updateLiveWidget(ctx);
-    updateStatus(ctx);
-
-    try {
-      let streamTaskId: string | null = followUpTaskId;
-      for await (const ev of agent.stream(
-        userMessage(promptText, {
-          taskId: followUpTaskId ?? undefined,
-          contextId: agent.contextId,
-        }),
-      )) {
-        if (ev.task) {
-          streamTaskId = ev.task.id;
-          if (!a2a.TERMINAL.has(ev.task.status.state)) {
-            activeTaskId = ev.task.id;
-            updateLiveWidget(ctx);
-          }
-          for (const m of ev.task.history) {
-            if (m.role === a2a.ROLE_AGENT && !seenMessageIds.has(m.messageId)) {
-              seenMessageIds.add(m.messageId);
-              if (m.text) {
-                postReply(m.text, ev.task.id);
-              }
-            }
-          }
-          if (ev.task.status.state === a2a.INPUT_REQUIRED) {
-            openTaskId = ev.task.id;
-            activeTaskId = ev.task.id;
-            ensureBackgroundWatcher(ev.task.id, ctx);
-            break;
-          }
-          if (a2a.TERMINAL.has(ev.task.status.state)) {
-            if (openTaskId === ev.task.id) {
-              openTaskId = null;
-            }
-            if (activeTaskId === ev.task.id) {
-              activeTaskId = null;
-            }
-            break;
-          }
-          continue;
-        }
-
-        const upd = ev.statusUpdate;
-        if (!upd) {
-          continue;
-        }
-        const tid = upd.taskId || streamTaskId;
-        const msg = upd.status.message;
-        if (msg && msg.role === a2a.ROLE_AGENT && !seenMessageIds.has(msg.messageId)) {
-          seenMessageIds.add(msg.messageId);
-          liveText = "";
-          if (msg.text) {
-            postReply(msg.text, tid ?? undefined);
-          }
-          updateLiveWidget(ctx);
-        }
-
-        if (upd.status.state === a2a.INPUT_REQUIRED && tid) {
-          openTaskId = tid;
-          activeTaskId = tid;
-          ensureBackgroundWatcher(tid, ctx);
-          break;
-        }
-        if (a2a.TERMINAL.has(upd.status.state)) {
-          if (tid && openTaskId === tid) {
-            openTaskId = null;
-          }
-          if (!tid || activeTaskId === tid) {
-            activeTaskId = null;
-          }
-          break;
-        }
-      }
-    } catch (err) {
-      if (activeTaskId && activeTaskId !== openTaskId) {
-        activeTaskId = null;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      if (err instanceof HarnessError) {
-        postReply(message);
-      } else {
-        ctx.ui.notify(`Graft error: ${message}`, "error");
-        postInfo(`**Graft error:** ${message}`);
-      }
-    } finally {
-      foregroundBusy = false;
-      clearLiveWidget(ctx);
-      flushActivity();
-      updateBranchWidget(ctx);
-      updateStatus(ctx);
-    }
-
-    return { action: "handled" };
-  });
-
+  // ------------------------------------------------------------------ Skills summary formatting
   function formatLoadedSkillsMarkdown(): string {
     const lines: string[] = [];
     const oneLine = (s: string): string => {
@@ -940,12 +1189,13 @@ export default function graftExtension(pi: ExtensionAPI): void {
 
   // ------------------------------------------------------------------ Slash commands
   pi.registerCommand("graft", {
-    description: "Control Graft takeover mode: /graft [on | off | status | skills]",
+    description: "Control Graft mode: /graft [on | off | status | skills]",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       currentCtx = ctx;
       const sub = args.trim().toLowerCase();
       if (sub === "on") {
         enabled = true;
+        syncActiveGraftTools(true);
         updateStatus(ctx);
         updateBranchWidget(ctx);
         ctx.ui.notify("Graft mode enabled.", "info");
@@ -953,10 +1203,11 @@ export default function graftExtension(pi: ExtensionAPI): void {
       }
       if (sub === "off") {
         enabled = false;
+        syncActiveGraftTools(false);
         clearLiveWidget(ctx);
         updateBranchWidget(ctx);
         updateStatus(ctx);
-        ctx.ui.notify("Graft mode disabled (using standard Pi agent loop).", "info");
+        ctx.ui.notify("Graft mode disabled (using vanilla Pi).", "info");
         return;
       }
       if (sub === "skills") {
@@ -964,15 +1215,15 @@ export default function graftExtension(pi: ExtensionAPI): void {
         return;
       }
       const liveNames = [...activeBranches.values()].map((b) => `${b.name} (${b.mode})`);
-      const toolSummary = activeToolNames.length > 0 ? activeToolNames.join(", ") : "none";
+      const toolSummary = activeWorkspaceTools.length > 0 ? activeWorkspaceTools.join(", ") : "none";
       const lines = [
         `**Graft:** ${enabled ? "enabled" : "disabled"}`,
         `- **Session:** \`${sessionId}\``,
         `- **Store:** \`${dbPath || "(not started)"}\``,
         `- **Model:** \`${provider ? `${provider.name}:${provider.model}` : "none"}\``,
-        `- **Tools:** ${toolSummary}`,
+        `- **Workspace tools:** ${toolSummary}`,
+        `- **Graft tools:** ${enabled ? GRAFT_REGISTERED_TOOLS.join(", ") : "inactive"}`,
         `- **Skills:** ${formatSkillsSummaryCount()}`,
-        `- **Open task:** ${openTaskId ? `\`${openTaskId}\`` : "none"}`,
         `- **Active branches:** ${liveNames.length > 0 ? liveNames.join(", ") : "none"}`,
       ];
       postInfo(lines.join("\n"));
@@ -1004,7 +1255,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("usage", {
-    description: "Show Graft token, prompt-cache, and per-role usage stats",
+    description: "Show Graft branch token, prompt-cache, and per-role usage stats",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       currentCtx = ctx;
       postInfo(formatUsage(provider));
@@ -1036,11 +1287,11 @@ export default function graftExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("stop", {
-    description: "Cancel active Graft task or stop named detached branches (/stop [branch-id...])",
+    description: "Stop active Graft branches (/stop [branch-id...])",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       currentCtx = ctx;
-      if (!agent || !store) {
-        ctx.ui.notify("Graft agent is not initialized.", "warning");
+      if (!bridge) {
+        ctx.ui.notify("Graft bridge is not initialized.", "warning");
         return;
       }
       const names = args
@@ -1049,41 +1300,19 @@ export default function graftExtension(pi: ExtensionAPI): void {
         .filter(Boolean);
 
       if (names.length === 0) {
-        const targetId = activeTaskId ?? openTaskId;
-        if (!targetId) {
-          ctx.ui.notify("No active Graft task to stop.", "info");
-          return;
+        const count = await bridge.stopAllActive();
+        if (!ctx.isIdle()) {
+          ctx.abort();
         }
-        try {
-          await agent.cancelTask({ id: targetId });
-          ctx.ui.notify(`Cancelled Graft task ${targetId}.`, "info");
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctx.ui.notify(`Could not cancel task: ${msg}`, "warning");
+        if (count === 0) {
+          ctx.ui.notify("No active Graft branches to stop.", "info");
+        } else {
+          ctx.ui.notify(`Stopped ${count} active Graft branch(es).`, "info");
         }
         return;
       }
 
-      const stopped: string[] = [];
-      const notes: string[] = [];
-      for (const name of names) {
-        const tl = store.timelineNamed(name, sessionId);
-        if (!tl) {
-          notes.push(`\`${name}\`: no such branch`);
-          continue;
-        }
-        const info = activeBranches.get(tl);
-        if (!info || info.mode !== "detached") {
-          notes.push(`\`${name}\`: not a running detached branch`);
-          continue;
-        }
-        try {
-          agent.host.machines.post(tl, "cancel");
-          stopped.push(name);
-        } catch (err) {
-          notes.push(`\`${name}\`: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
+      const { stopped, notes } = await bridge.stopNamedDetached(names);
       const parts: string[] = [];
       if (stopped.length > 0) {
         parts.push(`Stopping detached branch(es): ${stopped.map((s) => `\`${s}\``).join(", ")}.`);

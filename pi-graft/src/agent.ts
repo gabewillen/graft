@@ -63,6 +63,7 @@ export interface GraftConfig {
   persona?: string | (() => string);
   baseTools?: readonly string[];
   allowEmptySkills?: boolean;
+  alwaysGrantSearch?: boolean;
   catalogSkills?: readonly string[] | null;
   maxSteps?: number;
   compactTokens?: number | null;
@@ -292,6 +293,7 @@ export class GraftAgent {
       tools,
       baseTools: cfg.baseTools,
       allowEmptySkills: cfg.allowEmptySkills,
+      alwaysGrantSearch: cfg.alwaysGrantSearch,
       catalogSkills,
       trace: cfg.trace,
       maxSteps: this.config.maxSteps,

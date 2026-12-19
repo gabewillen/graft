@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentMessage, AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type {
   AssistantMessage,
   AssistantMessageEvent,
@@ -10,13 +11,15 @@ import type {
   ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type {
+  BeforeAgentStartEvent,
+  ContextEventResult,
+  CustomMessage,
   ExtensionAPI,
   ExtensionCommandContext,
-  ExtensionContext,
-  InputEvent,
-  InputEventResult,
+  ExtensionToolContext,
   MessageRenderer,
-  TerminalInputHandler,
+  ToolCallEventResult,
+  ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { PiModelProvider, fromPiAssistantMessage, toPiContext } from "../src/providers.js";
 
@@ -38,7 +41,7 @@ vi.mock("@earendil-works/pi-tui", () => {
   }
   class Markdown {
     text: string;
-    constructor(text: string) {
+    constructor(text = "") {
       this.text = text;
     }
     setText(t: string) {
@@ -57,28 +60,41 @@ const mockHostState = vi.hoisted(() => ({
   loadSkillsImpl: () => ({ skills: [] as any[], diagnostics: [] as any[] }),
 }));
 
-vi.mock("@earendil-works/pi-coding-agent", () => {
-  const makeTool = (name: string, fn?: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>) => ({
+function makeMockAgentTool(
+  name: string,
+  fn?: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<string> | string,
+): AgentTool<any> {
+  return {
     name,
     label: name,
     description: `Mock ${name} tool`,
-    parameters: { type: "object", properties: { path: { type: "string" }, command: { type: "string" } } },
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        command: { type: "string" },
+        query: { type: "string" },
+      },
+    },
     execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
       const text = fn ? await fn(params, signal) : `${name}:${JSON.stringify(params)}`;
       return { content: [{ type: "text", text }], details: undefined };
     },
-  });
+  };
+}
+
+vi.mock("@earendil-works/pi-coding-agent", () => {
   return {
     getAgentDir: () => mockHostState.agentDir,
     loadSkills: (opts: any) => (mockHostState.loadSkillsImpl as any)(opts),
-    createReadTool: () => makeTool("read"),
-    createGrepTool: () => makeTool("grep"),
-    createFindTool: () => makeTool("find"),
-    createLsTool: () => makeTool("ls"),
-    createEditTool: () => makeTool("edit"),
-    createWriteTool: () => makeTool("write"),
+    createReadTool: () => makeMockAgentTool("read"),
+    createGrepTool: () => makeMockAgentTool("grep"),
+    createFindTool: () => makeMockAgentTool("find"),
+    createLsTool: () => makeMockAgentTool("ls"),
+    createEditTool: () => makeMockAgentTool("edit"),
+    createWriteTool: () => makeMockAgentTool("write"),
     createBashTool: () =>
-      makeTool("bash", async (params, signal) => {
+      makeMockAgentTool("bash", async (params, signal) => {
         if (params.command === "sleep") {
           await new Promise<void>((resolve, reject) => {
             const t = setTimeout(resolve, 5000);
@@ -193,6 +209,33 @@ function makeAssistantMsg(
   };
 }
 
+function makePromptOptions(cwd: string, sections: Record<string, string> = {}) {
+  return {
+    cwd,
+    selectedTools: ["read", "bash", "edit", "write", "fork", "stop", "search"],
+    hiddenTools: [],
+    toolSnippets: {},
+    toolGuidelines: {},
+    promptGuidelines: [],
+    appendSystemPrompt: "",
+    sections: { ...sections },
+    contextFiles: [],
+    skills: [],
+  };
+}
+
+function messageText(msg: any): string {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((b: any) => b.type === "text" && typeof b.text === "string")
+      .map((b: any) => b.text)
+      .join("\n");
+  }
+  return "";
+}
+
 describe("PiModelProvider stream & context translation", () => {
   it("translates neutral messages (including assistant-first and toolResult) to Pi Context and streams events", async () => {
     const model = makeTestModel();
@@ -285,10 +328,10 @@ describe("PiModelProvider stream & context translation", () => {
     expect(capturedOptions?.reasoning).toBe("medium");
 
     expect(resp.blocks).toEqual([
-      { type: "thinking", thinking: "plan ", signature: "sig-1" },
+      { type: "thinking", thinking: "plan step", signature: "sig-1" },
       { type: "text", text: "Hello Pi!" },
       { type: "tool_use", id: "tc-1", name: "read", input: { path: "README.md" } },
-    ].map((b) => (b.type === "thinking" ? { ...b, thinking: "plan step" } : b)));
+    ]);
 
     expect(provider.usage.calls).toBe(1);
     expect(provider.usage.uncached).toBe(120);
@@ -347,15 +390,16 @@ describe("PiModelProvider stream & context translation", () => {
   });
 });
 
-describe("graftExtension (Option B Pi extension)", () => {
+describe("graftExtension (native Pi lifecycle & tool composition)", () => {
   function createMockHarness(
     cwd: string,
-    streamHandler: (model: Model, ctx: Context, opts?: ModelsSimpleStreamOptions) => any,
+    branchStreamHandler: (model: Model, ctx: Context, opts?: ModelsSimpleStreamOptions) => any,
     initialFlags: Record<string, boolean | string> = {},
     hostOptions: {
       isProjectTrusted?: boolean;
       systemPrompt?: string;
       activeTools?: string[];
+      runtimeTools?: AgentTool<any>[];
       settings?: Record<string, unknown>;
       commands?: Array<{
         name: string;
@@ -372,16 +416,27 @@ describe("graftExtension (Option B Pi extension)", () => {
     } = {},
   ) {
     const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const registeredTools = new Map<string, ToolDefinition<any, any, any>>();
     const commands = new Map<string, { description?: string; handler: (args: string, ctx: any) => Promise<void> }>();
     const flags = new Map<string, { type: "boolean" | "string"; default?: boolean | string; description?: string }>();
     const flagValues = new Map<string, boolean | string>(Object.entries(initialFlags));
     const renderers = new Map<string, MessageRenderer<any>>();
-    const sentMessages: Array<{ customType: string; content: unknown; display: boolean; details?: unknown }> = [];
+    const sentMessages: Array<{
+      customType: string;
+      content: unknown;
+      display: boolean;
+      details?: unknown;
+      options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" };
+    }> = [];
     const notifications: Array<{ message: string; type?: string }> = [];
     const statuses = new Map<string, string | undefined>();
     const widgets = new Map<string, string[] | undefined>();
-    const terminalListeners = new Set<TerminalInputHandler>();
+    const branchEntries: any[] = [];
 
+    let activeTools = [
+      ...(hostOptions.activeTools ?? ["read", "bash", "edit", "write", "grep", "find", "ls"]),
+    ];
+    let liveSystemPrompt = hostOptions.systemPrompt ?? "You are Pi, an expert coding assistant.";
     const model = makeTestModel();
 
     const pi: ExtensionAPI = {
@@ -397,6 +452,12 @@ describe("graftExtension (Option B Pi extension)", () => {
           );
         };
       }) as any,
+      registerTool: (tool) => {
+        registeredTools.set(tool.name, tool);
+        if (!activeTools.includes(tool.name)) {
+          activeTools.push(tool.name);
+        }
+      },
       registerCommand: (name, options) => {
         commands.set(name, { description: options.description, handler: options.handler });
       },
@@ -411,18 +472,21 @@ describe("graftExtension (Option B Pi extension)", () => {
       registerMessageRenderer: (customType, renderer) => {
         renderers.set(customType, renderer);
       },
-      sendMessage: (msg) => {
+      sendMessage: (msg, options) => {
         sentMessages.push({
           customType: msg.customType,
           content: msg.content,
           display: msg.display,
           details: msg.details,
+          options,
         });
       },
       sendUserMessage: () => {},
       appendEntry: () => {},
-      getActiveTools: () =>
-        hostOptions.activeTools ?? ["read", "bash", "edit", "write", "grep", "find", "ls"],
+      getActiveTools: () => [...activeTools],
+      setActiveTools: (names: string[]) => {
+        activeTools = [...names];
+      },
       getSettings: () => hostOptions.settings ?? {},
       getCommands: () => hostOptions.commands ?? [],
       getThinkingLevel: () => "low",
@@ -441,8 +505,7 @@ describe("graftExtension (Option B Pi extension)", () => {
       abort: () => {},
       hasPendingMessages: () => false,
       shutdown: () => {},
-      getSystemPrompt: () =>
-        hostOptions.systemPrompt ?? "You are Pi, an expert coding assistant.",
+      getSystemPrompt: () => liveSystemPrompt,
       waitForIdle: async () => {},
       sessionManager: {
         getCwd: () => cwd,
@@ -450,13 +513,15 @@ describe("graftExtension (Option B Pi extension)", () => {
         getSessionId: () => "pi-sess-test",
         getSessionFile: () => undefined,
         getSessionName: () => "test",
+        getBranch: () => branchEntries,
+        getEntries: () => branchEntries,
       },
       modelRegistry: {
         getAll: () => [model],
         getAvailable: () => [model],
         find: (_p: string, id: string) => (id === model.id ? model : undefined),
         hasConfiguredAuth: () => true,
-        streamSimple: streamHandler,
+        streamSimple: branchStreamHandler,
         complete: async () => makeAssistantMsg(model, []),
       } as any,
       ui: {
@@ -466,10 +531,7 @@ describe("graftExtension (Option B Pi extension)", () => {
         notify: (message, type) => {
           notifications.push({ message, type });
         },
-        onTerminalInput: (handler) => {
-          terminalListeners.add(handler);
-          return () => terminalListeners.delete(handler);
-        },
+        onTerminalInput: () => () => {},
         setStatus: (key, text) => {
           statuses.set(key, text);
         },
@@ -490,6 +552,17 @@ describe("graftExtension (Option B Pi extension)", () => {
       },
     };
 
+    const makeToolCtx = (extraTools?: AgentTool<any>[]): ExtensionToolContext => ({
+      ...ctx,
+      tools: extraTools ?? hostOptions.runtimeTools ?? [
+        makeMockAgentTool("read"),
+        makeMockAgentTool("bash"),
+      ],
+      executeTool: async () => {
+        throw new Error("not used directly");
+      },
+    });
+
     const emit = async (event: string, payload: any): Promise<any> => {
       let last: any;
       for (const h of handlers.get(event) ?? []) {
@@ -498,10 +571,16 @@ describe("graftExtension (Option B Pi extension)", () => {
       return last;
     };
 
+    const setLiveSystemPrompt = (next: string): void => {
+      liveSystemPrompt = next;
+    };
+
     return {
       pi,
       ctx,
       model,
+      handlers,
+      registeredTools,
       flags,
       commands,
       renderers,
@@ -509,29 +588,94 @@ describe("graftExtension (Option B Pi extension)", () => {
       notifications,
       statuses,
       widgets,
-      terminalListeners,
+      branchEntries,
+      makeToolCtx,
       emit,
+      setLiveSystemPrompt,
+      getActiveTools: () => [...activeTools],
     };
   }
 
-  it("registers all CLI flags, commands, renderers, intercepts input, toggles /graft off/on, and cleans up on shutdown", async () => {
+  it("registers tools/flags/commands without hijacking pi.on('input'), runs a current branch with live progress, and projects pointer-joined main context", async () => {
     const cwd = makeTempDir();
     const dbFile = path.join(cwd, "custom.db");
     const widgetSnapshots: Array<string[] | undefined> = [];
+    const partialUpdates: string[] = [];
 
+    let resolveStep2Started!: () => void;
+    const step2Started = new Promise<void>((r) => {
+      resolveStep2Started = r;
+    });
+    let releaseStep2!: () => void;
+    const step2Gate = new Promise<void>((r) => {
+      releaseStep2 = r;
+    });
+
+    let branchCalls = 0;
     const harness = createMockHarness(
       cwd,
       (model) => {
-        const msg = makeAssistantMsg(model, [{ type: "text", text: "Reply from Graft!" }]);
-        return makeFakeEventStream(
+        branchCalls += 1;
+        if (branchCalls === 1) {
+          const msg = makeAssistantMsg(
+            model,
+            [
+              { type: "thinking", thinking: "Inspecting HANDOFF.md in branch" },
+              { type: "toolCall", id: "b-read-1", name: "read", arguments: { path: "HANDOFF.md" } },
+            ],
+            { stopReason: "toolUse" },
+          );
+          return makeFakeEventStream(
+            [
+              { type: "start", partial: msg },
+              {
+                type: "thinking_delta",
+                contentIndex: 0,
+                delta: "Inspecting HANDOFF.md in branch",
+                partial: msg,
+              },
+              {
+                type: "toolcall_end",
+                contentIndex: 1,
+                toolCall: { type: "toolCall", id: "b-read-1", name: "read", arguments: { path: "HANDOFF.md" } },
+                partial: msg,
+              },
+              { type: "done", reason: "toolUse", message: msg },
+            ],
+            msg,
+          );
+        }
+        const msg = makeAssistantMsg(
+          model,
           [
-            { type: "start", partial: msg },
-            { type: "text_delta", contentIndex: 0, delta: "Reply ", partial: msg },
-            { type: "text_delta", contentIndex: 0, delta: "from Graft!", partial: msg },
-            { type: "done", reason: "stop", message: msg },
+            { type: "thinking", thinking: "Summarizing HANDOFF findings" },
+            { type: "text", text: "Checked HANDOFF.md: all tests green." },
           ],
-          msg,
+          { stopReason: "stop" },
         );
+        return {
+          async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
+            yield { type: "start", partial: msg };
+            yield {
+              type: "thinking_delta",
+              contentIndex: 0,
+              delta: "Summarizing HANDOFF findings",
+              partial: msg,
+            };
+            resolveStep2Started();
+            await step2Gate;
+            yield {
+              type: "text_delta",
+              contentIndex: 1,
+              delta: "Checked HANDOFF.md: all tests green.",
+              partial: msg,
+            };
+            yield { type: "done", reason: "stop", message: msg };
+          },
+          async result() {
+            return msg;
+          },
+        };
       },
       { "graft-db": dbFile },
     );
@@ -546,7 +690,11 @@ describe("graftExtension (Option B Pi extension)", () => {
 
     graftExtension(harness.pi);
 
-    // Flags & commands & renderers registered
+    // NO input hijack handler registered!
+    expect(harness.handlers.get("input")).toBeUndefined();
+
+    // Real Pi tools, flags, commands registered
+    expect([...harness.registeredTools.keys()].sort()).toEqual(["fork", "search", "stop"]);
     expect([...harness.flags.keys()].sort()).toEqual([
       "graft-db",
       "graft-min-branch-skills",
@@ -562,36 +710,129 @@ describe("graftExtension (Option B Pi extension)", () => {
       "stop",
       "usage",
     ]);
-    expect(harness.renderers.has("graft-reply")).toBe(true);
-    expect(harness.renderers.has("graft-activity")).toBe(true);
-    expect(harness.renderers.has("graft-info")).toBe(true);
 
-    // Start session
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     expect(harness.statuses.get("graft")).toBe("graft: idle");
     expect(fs.existsSync(dbFile)).toBe(true);
-    expect(harness.terminalListeners.size).toBe(1);
 
-    // Input interception returns { action: "handled" } and posts reply
-    const inputEvt: InputEvent = { type: "input", text: "hello graft", source: "interactive" };
-    const res = (await harness.emit("input", inputEvt)) as InputEventResult;
-    expect(res).toEqual({ action: "handled" });
+    // Turn 1: user prompt flows through native before_agent_start + context
+    const promptOpts = makePromptOptions(cwd);
+    const startEvt: BeforeAgentStartEvent = {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check repo status",
+      systemPrompt: "You are Pi, an expert coding assistant.",
+      systemPromptOptions: promptOpts,
+    };
+    await harness.emit("before_agent_start", startEvt);
 
-    // Saw live widget updates and cleared at end
-    expect(widgetSnapshots.some((w) => w && w.join("\n").includes("Reply from Graft!"))).toBe(true);
+    // Injects sections.graft without modifying Pi's base prompt
+    expect(promptOpts.sections.graft).toContain("## fork");
+    expect(promptOpts.sections.graft).toContain("search(query, limit?, scope?)");
+
+    // `context` returns [#1]-tagged SQLite view
+    const ctxRes1 = (await harness.emit("context", {
+      type: "context",
+      messages: [{ role: "user", content: [{ type: "text", text: "Check repo status" }], timestamp: 1 }],
+    })) as ContextEventResult;
+    expect(ctxRes1.messages).toHaveLength(1);
+    expect(messageText(ctxRes1.messages![0])).toBe("[#1] Check repo status");
+
+    // Main emits assistant toolCall -> fork(current={...})
+    const forkCallMsg = makeAssistantMsg(
+      harness.model,
+      [
+        {
+          type: "toolCall",
+          id: "tc-fork-1",
+          name: "fork",
+          arguments: {
+            current: {
+              id: "status-check",
+              skills: [],
+              messages: [1],
+              reason: "inspect repo status",
+            },
+          },
+        },
+      ],
+      { stopReason: "toolUse" },
+    );
+    await harness.emit("message_end", { type: "message_end", message: forkCallMsg });
+
+    // Execute registered `fork` tool
+    const forkTool = harness.registeredTools.get("fork")!;
+    const forkPromise = forkTool.execute(
+      "tc-fork-1",
+      {
+        current: {
+          id: "status-check",
+          skills: [],
+          messages: [1],
+          reason: "inspect repo status",
+        },
+      },
+      undefined,
+      (partial) => partialUpdates.push(messageText(partial)),
+      harness.makeToolCtx([
+        makeMockAgentTool("read", () => "NOISY_RAW_HANDOFF_CONTENT_SHOULD_STAY_OFF_MAIN"),
+      ]),
+    );
+
+    try {
+      await step2Started;
+      await new Promise((r) => setTimeout(r, 15));
+
+      const midRunWidget = harness.widgets.get("graft-live");
+      expect(midRunWidget).toBeDefined();
+      expect(midRunWidget![0]).toContain("status-check");
+      expect(midRunWidget![0]).toContain("step 2");
+      expect(midRunWidget!.join("\n")).toContain("Summarizing HANDOFF findings");
+      expect(midRunWidget!.join("\n")).toContain("read HANDOFF.md");
+      expect(partialUpdates.length).toBeGreaterThan(0);
+    } finally {
+      releaseStep2();
+    }
+
+    const forkResult = (await forkPromise) as AgentToolResult<any>;
+    expect(forkResult.isError).toBe(false);
+    expect(forkResult.terminate).toBeUndefined();
+    expect(messageText(forkResult)).toContain("Checked HANDOFF.md: all tests green.");
     expect(harness.widgets.get("graft-live")).toBeUndefined();
 
-    // Posted graft-user and graft-reply
-    const reply = harness.sentMessages.find((m) => m.customType === "graft-reply");
-    expect(reply?.content).toBe("Reply from Graft!");
+    // Renderers smoke check
+    const callComp = forkTool.renderCall!(
+      { current: { id: "status-check", reason: "inspect repo status" } },
+      harness.ctx.ui.theme,
+      {} as any,
+    );
+    expect(callComp.render(80)[0]).toContain("status-check");
+    const resComp = forkTool.renderResult!(
+      forkResult,
+      { expanded: false, isPartial: false },
+      harness.ctx.ui.theme,
+      {} as any,
+    );
+    expect(resComp.render(80).join("\n")).toContain("Checked HANDOFF.md: all tests green.");
 
-    // Slash commands emit formatted info
+    // Next `context` call sees pointer-joined branch text + merge() + merge result with ZERO branch tool noise!
+    const ctxRes2 = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const serialized = JSON.stringify(ctxRes2.messages);
+    expect(serialized).toContain("Checked HANDOFF.md: all tests green.");
+    expect(serialized).toContain("merge-status-check");
+    expect(serialized).toContain("status-check merged.");
+    expect(serialized).not.toContain("NOISY_RAW_HANDOFF_CONTENT_SHOULD_STAY_OFF_MAIN");
+
+    // Slash commands work cleanly
     for (const [cmd, arg] of [
       ["graft", "status"],
       ["branches", ""],
       ["usage", ""],
       ["sessions", ""],
-      ["search", "hello"],
+      ["search", "NOISY_RAW_HANDOFF"],
       ["dump", ""],
     ] as const) {
       const before = harness.sentMessages.length;
@@ -600,450 +841,661 @@ describe("graftExtension (Option B Pi extension)", () => {
       expect(harness.sentMessages[before].customType).toBe("graft-info");
     }
 
-    // Slash command passthrough in input handler
-    const slashRes = (await harness.emit("input", {
-      type: "input",
-      text: "/branches",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(slashRes).toEqual({ action: "continue" });
-
-    // /graft off switches input to passthrough { action: "continue" }
-    await harness.commands.get("graft")!.handler("off", harness.ctx);
-    expect(harness.statuses.get("graft")).toBe("graft: off");
-    const offRes = (await harness.emit("input", {
-      type: "input",
-      text: "normal pi turn",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(offRes).toEqual({ action: "continue" });
-
-    // /graft on re-enables takeover
-    await harness.commands.get("graft")!.handler("on", harness.ctx);
-    expect(harness.statuses.get("graft")).toBe("graft: idle");
-
-    // Renderer smoke checks
-    const replyComp = harness.renderers.get("graft-reply")!(
-      { role: "custom", customType: "graft-reply", content: "**bold**", display: true, timestamp: 0 },
-      { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "ctrl+o to expand" },
-      harness.ctx.ui.theme,
-    );
-    expect(replyComp?.render(80)).toEqual(["**bold**"]);
-
-    const actCollapsed = harness.renderers.get("graft-activity")!(
-      {
-        role: "custom",
-        customType: "graft-activity",
-        content: "fork -> exp",
-        display: true,
-        details: { summary: "fork -> exp", lines: ["fork -> exp", "merge <- exp"] },
-        timestamp: 0,
-      },
-      { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "ctrl+o to expand" },
-      harness.ctx.ui.theme,
-    );
-    expect(actCollapsed?.render(80)[0]).toContain("fork -> exp");
-
-    // Shutdown cleans up store, agent, status, and terminal input listener
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-    expect(harness.terminalListeners.size).toBe(0);
     expect(harness.statuses.get("graft")).toBeUndefined();
   });
 
-  it("handles model_select, thinking_level_select, and Esc cancellation during an active detached task", async () => {
+  it("composes natively with @kky42/pi-goal custom triggerTurn messages, preserves extension-injected custom reminders, and handles unknown / typos like /gaol", async () => {
     const cwd = makeTempDir();
-    let callCount = 0;
+    let capturedBranchSystem = "";
 
     const harness = createMockHarness(cwd, (model, ctx) => {
-      callCount += 1;
+      capturedBranchSystem = ctx.systemPrompt ?? "";
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Goal step done." }]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1) @kky42/pi-goal starts a turn via pi.sendMessage({ customType: "pi-codex-goal", ... }, { triggerTurn: true })
+    const goalTriggerMsg: CustomMessage = {
+      role: "custom",
+      customType: "pi-codex-goal",
+      content: "<goal>Implement native Pi lifecycle composition</goal>",
+      display: true,
+      timestamp: 1001,
+    };
+    const promptOpts = makePromptOptions(cwd, {
+      goal: "<goal_state>Active goal: ship native Pi composition</goal_state>",
+    });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "custom",
+      message: goalTriggerMsg,
+      systemPrompt:
+        "You are Pi.\n\n<goal>\n<goal_state>Active goal: ship native Pi composition</goal_state>\n</goal>",
+      systemPromptOptions: promptOpts,
+    });
+
+    expect(promptOpts.sections.graft).toContain("## fork");
+    expect(promptOpts.sections.goal).toContain("Active goal");
+
+    // Another extension's before_agent_start also returned `{ message: reminderMsg }`
+    const reminderMsg: CustomMessage = {
+      role: "custom",
+      customType: "pi-goal-reminder",
+      content: "Verify all tests before closing the goal.",
+      display: false,
+      timestamp: 1002,
+    };
+
+    const ctxAfterGoal = (await harness.emit("context", {
+      type: "context",
+      messages: [goalTriggerMsg as unknown as AgentMessage, reminderMsg as unknown as AgentMessage],
+    })) as ContextEventResult;
+
+    // SQLite view contains `[#1] <goal>...` (not duplicated), AND trailing `pi-goal-reminder` is preserved!
+    expect(ctxAfterGoal.messages).toHaveLength(2);
+    expect(ctxAfterGoal.messages![0].role).toBe("user");
+    expect(messageText(ctxAfterGoal.messages![0])).toBe(
+      "[#1] <goal>Implement native Pi lifecycle composition</goal>",
+    );
+    expect((ctxAfterGoal.messages![1] as any).role).toBe("custom");
+    expect((ctxAfterGoal.messages![1] as any).customType).toBe("pi-goal-reminder");
+
+    // Fork a branch while pi-goal's <goal> section is active in ctx.getSystemPrompt() (alongside <graft>)
+    harness.setLiveSystemPrompt(
+      "You are Pi.\n\n<goal>\nActive goal: ship native Pi composition\n</goal>\n\n<graft>\n## fork\nMAIN ONLY\n</graft>",
+    );
+    const forkCallMsg = makeAssistantMsg(
+      harness.model,
+      [
+        {
+          type: "toolCall",
+          id: "tc-goal-fork",
+          name: "fork",
+          arguments: {
+            current: { id: "goal-work", skills: [], messages: [1], reason: "do goal step", wake: false },
+          },
+        },
+      ],
+      { stopReason: "toolUse" },
+    );
+    await harness.emit("message_end", { type: "message_end", message: forkCallMsg });
+    const forkRes = await harness.registeredTools.get("fork")!.execute(
+      "tc-goal-fork",
+      { current: { id: "goal-work", skills: [], messages: [1], reason: "do goal step", wake: false } },
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+
+    // wake: false + clean reply => terminate: true
+    expect(forkRes.terminate).toBe(true);
+    // Branch inherited <goal> section from Pi's system prompt, WITHOUT main's <graft> / ## fork!
+    expect(capturedBranchSystem).toContain("Active goal: ship native Pi composition");
+    expect(capturedBranchSystem).not.toContain("MAIN ONLY");
+    expect(capturedBranchSystem).toContain("## merge");
+
+    // 2) Unknown slash typo `/gaol resume` flows natively through before_agent_start ("user")
+    const typoOpts = makePromptOptions(cwd);
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "/gaol resume",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: typoOpts,
+    });
+    const ctxAfterTypo = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const lastMsg = ctxAfterTypo.messages![ctxAfterTypo.messages!.length - 1];
+    expect(messageText(lastMsg)).toContain("/gaol resume");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("exposes third-party extension tools (pi-web-access web_search) and MCP tools to BOTH current and detached branches", async () => {
+    const cwd = makeTempDir();
+    const invoked: string[] = [];
+
+    const webSearchTool = makeMockAgentTool("web_search", (args) => {
+      invoked.push(`web_search:${String(args.query ?? "")}`);
+      return `Web result for ${String(args.query ?? "")}`;
+    });
+    const mcpLookupTool = makeMockAgentTool("mcp__docs__lookup", (args) => {
+      invoked.push(`mcp__docs__lookup:${String(args.query ?? "")}`);
+      return `MCP doc for ${String(args.query ?? "")}`;
+    });
+
+    const branchStep = new Map<string, number>();
+    const harness = createMockHarness(cwd, (model, ctx) => {
+      const sys = ctx.systemPrompt ?? "";
+      const isCurrent = sys.includes("id cur-web");
+      const branchId = isCurrent ? "cur-web" : "det-mcp";
+      const step = (branchStep.get(branchId) ?? 0) + 1;
+      branchStep.set(branchId, step);
+
       const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-      if (toolNames.has("fork")) {
-        if (callCount === 1) {
+      expect(toolNames.has("web_search")).toBe(true);
+      expect(toolNames.has("mcp__docs__lookup")).toBe(true);
+      expect(toolNames.has("search")).toBe(true);
+      expect(toolNames.has("fork")).toBe(false);
+
+      if (step === 1) {
+        const call = isCurrent
+          ? { type: "toolCall" as const, id: "ws-1", name: "web_search", arguments: { query: "pi extensions" } }
+          : { type: "toolCall" as const, id: "mcp-1", name: "mcp__docs__lookup", arguments: { query: "hsm" } };
+        const msg = makeAssistantMsg(model, [call], { stopReason: "toolUse" });
+        return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
+      }
+      const msg = makeAssistantMsg(model, [
+        { type: "text", text: isCurrent ? "Current web search finished." : "Detached MCP lookup finished." },
+      ]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Search web and MCP docs",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+
+    const forkArgs = {
+      current: { id: "cur-web", skills: [], messages: [1], reason: "search web" },
+      detached: [{ id: "det-mcp", skills: [], messages: [1], reason: "lookup mcp docs" }],
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-ext-tools", name: "fork", arguments: forkArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+
+    const forkRes = await harness.registeredTools.get("fork")!.execute(
+      "tc-ext-tools",
+      forkArgs,
+      undefined,
+      undefined,
+      harness.makeToolCtx([
+        makeMockAgentTool("read"),
+        webSearchTool,
+        mcpLookupTool,
+        // Own tools in ctx.tools must be filtered out from branch baseTools
+        makeMockAgentTool("fork"),
+        makeMockAgentTool("stop"),
+        makeMockAgentTool("search"),
+      ]),
+    );
+    expect(forkRes.isError).toBe(false);
+
+    // Wait briefly for detached branch to finish & commit join
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(invoked).toContain("web_search:pi extensions");
+    expect(invoked).toContain("mcp__docs__lookup:hsm");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("automatically grants `search` to forked branches even with skills: [] so branches recall dropped tool outputs without sqlite3", async () => {
+    const cwd = makeTempDir();
+    let branch1Step = 0;
+    let branch2Step = 0;
+    let branch2SearchOutput = "";
+
+    const harness = createMockHarness(cwd, (model, ctx) => {
+      const sys = ctx.systemPrompt ?? "";
+      if (sys.includes("id first-scan")) {
+        branch1Step += 1;
+        if (branch1Step === 1) {
           const msg = makeAssistantMsg(
             model,
-            [
-              {
-                type: "toolCall",
-                id: "fork-bg",
-                name: "fork",
-                arguments: {
-                  detached: [
-                    {
-                      id: "bg-runner",
-                      skills: [],
-                      messages: [1],
-                      reason: "run slow bash",
-                    },
-                    {
-                      id: "bg-runner-2",
-                      skills: [],
-                      messages: [1],
-                      reason: "run slow bash too",
-                    },
-                  ],
-                },
-              },
-            ],
+            [{ type: "toolCall", id: "r-secret", name: "read", arguments: { path: "build.log" } }],
             { stopReason: "toolUse" },
           );
           return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
         }
-        const msg = makeAssistantMsg(model, [{ type: "text", text: "Started bg-runner." }]);
+        const msg = makeAssistantMsg(model, [{ type: "text", text: "Build log scanned cleanly." }]);
         return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
       }
-      // Detached branch runs slow bash
-      const msg = makeAssistantMsg(
-        model,
-        [{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "sleep" } }],
-        { stopReason: "toolUse" },
-      );
-      return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-    });
 
-    graftExtension(harness.pi);
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-
-    // Switch model and thinking level live
-    const newModel = makeTestModel("claude-opus-4-6", "anthropic");
-    await harness.emit("model_select", {
-      type: "model_select",
-      model: newModel,
-      previousModel: harness.model,
-      source: "set",
-    });
-    await harness.emit("thinking_level_select", {
-      type: "thinking_level_select",
-      level: "high",
-      previousLevel: "low",
-    });
-
-    const res = (await harness.emit("input", {
-      type: "input",
-      text: "run slow command",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(res).toEqual({ action: "handled" });
-
-    // Detached branch is running -> status shows detached and Esc consumes input & cancels task
-    const [listener] = [...harness.terminalListeners];
-    expect(listener).toBeDefined();
-    const consumed = listener("\x1b");
-    expect(consumed).toEqual({ consume: true });
-    expect(harness.notifications.some((n) => n.message.includes("Cancelling"))).toBe(true);
-
-    // Wait briefly for cancel to propagate cleanly
-    await new Promise((r) => setTimeout(r, 100));
-    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-  });
-
-  it("parses --graft-min-branch-skills values cleanly", () => {
-    expect(parseMinBranchSkills(undefined)).toBe(2);
-    expect(parseMinBranchSkills("none")).toBeNull();
-    expect(parseMinBranchSkills("0")).toBeNull();
-    expect(parseMinBranchSkills("3")).toBe(3);
-  });
-
-  it("shows live step progress, streamed thinking, tool activity, (Esc to cancel), and progressive activity flush during multi-step current branch runs", async () => {
-    const cwd = makeTempDir();
-    const widgetSnapshots: Array<string[] | undefined> = [];
-
-    let resolveStep2Started!: () => void;
-    const step2Started = new Promise<void>((r) => {
-      resolveStep2Started = r;
-    });
-    let releaseStep2!: () => void;
-    const step2Gate = new Promise<void>((r) => {
-      releaseStep2 = r;
-    });
-
-    let branchCalls = 0;
-
-    const harness = createMockHarness(cwd, (model, ctx) => {
+      // Branch 2: forked with skills: [] — MUST have `search` automatically!
+      branch2Step += 1;
       const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-      if (toolNames.has("fork")) {
+      expect(toolNames.has("search")).toBe(true);
+
+      if (branch2Step === 1) {
         const msg = makeAssistantMsg(
           model,
-          [
-            {
-              type: "toolCall",
-              id: "fork-status",
-              name: "fork",
-              arguments: {
-                current: {
-                  id: "status-check",
-                  skills: [],
-                  messages: [1],
-                  reason: "inspect repo status",
-                  wake: false,
-                },
-              },
-            },
-          ],
+          [{ type: "toolCall", id: "b2-search", name: "search", arguments: { query: "SECRET_BUILD_HASH_99142" } }],
           { stopReason: "toolUse" },
         );
         return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
       }
-
-      branchCalls += 1;
-      if (branchCalls === 1) {
-        const msg = makeAssistantMsg(
-          model,
-          [
-            { type: "thinking", thinking: "Inspecting HANDOFF.md to check repo state" },
-            { type: "toolCall", id: "read-1", name: "read", arguments: { path: "HANDOFF.md" } },
-          ],
-          { stopReason: "toolUse" },
-        );
-        return makeFakeEventStream(
-          [
-            { type: "start", partial: msg },
-            {
-              type: "thinking_delta",
-              contentIndex: 0,
-              delta: "Inspecting HANDOFF.md to check repo state",
-              partial: msg,
-            },
-            {
-              type: "toolcall_end",
-              contentIndex: 1,
-              toolCall: {
-                type: "toolCall",
-                id: "read-1",
-                name: "read",
-                arguments: { path: "HANDOFF.md" },
-              },
-              partial: msg,
-            },
-            { type: "done", reason: "toolUse", message: msg },
-          ],
-          msg,
-        );
-      }
-
-      // Step 2: stream thinking, pause so we can inspect live widget and transcript mid-run, then reply
-      const msg = makeAssistantMsg(
-        model,
-        [
-          { type: "thinking", thinking: "Summarizing HANDOFF findings for user" },
-          { type: "text", text: "Status check complete." },
-        ],
-        { stopReason: "stop" },
-      );
-      return {
-        async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
-          yield { type: "start", partial: msg };
-          yield {
-            type: "thinking_delta",
-            contentIndex: 0,
-            delta: "Summarizing HANDOFF findings for user",
-            partial: msg,
-          };
-          resolveStep2Started();
-          await step2Gate;
-          yield { type: "text_delta", contentIndex: 1, delta: "Status check complete.", partial: msg };
-          yield { type: "done", reason: "stop", message: msg };
-        },
-        async result() {
-          return msg;
-        },
-      };
+      const lastToolRes = [...ctx.messages].reverse().find((m) => m.role === "toolResult");
+      branch2SearchOutput = messageText(lastToolRes);
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Found hash via search." }]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
     });
-
-    const origSetWidget = harness.ctx.ui.setWidget;
-    harness.ctx.ui.setWidget = ((key: string, content: any) => {
-      if (key === "graft-live") {
-        widgetSnapshots.push(Array.isArray(content) ? [...content] : undefined);
-      }
-      origSetWidget(key, content);
-    }) as any;
 
     graftExtension(harness.pi);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Scan build log",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
 
-    const inputPromise = harness.emit("input", {
-      type: "input",
-      text: "check workspace status",
-      source: "interactive",
-    }) as Promise<InputEventResult>;
-
-    try {
-      await step2Started;
-      // Allow microtasks for widget updates to flush
-      await new Promise((r) => setTimeout(r, 15));
-
-      const midRunWidget = harness.widgets.get("graft-live");
-      expect(midRunWidget).toBeDefined();
-      const midRunText = (midRunWidget ?? []).join("\n");
-
-      // Header must show active task Esc hint AND step progress (step 1 seen earlier, now step 2)
-      expect(midRunWidget![0]).toContain("(Esc to cancel)");
-      expect(midRunWidget![0]).toContain("status-check");
-      expect(midRunWidget![0]).toContain("step 2");
-      expect(
-        widgetSnapshots.some(
-          (w) => w && w[0].includes("status-check") && w[0].includes("step 1"),
-        ),
-      ).toBe(true);
-
-      // Body must show streamed thinking and completed tool activity instead of frozen `thinking…`
-      expect(midRunText).toContain("Summarizing HANDOFF findings for user");
-      expect(midRunText).toContain("read HANDOFF.md");
-      expect(midRunText).not.toContain("thinking…");
-
-      // Fork and/or completed step 1 tool activity must be flushed mid-run (before turn ends)
-      const midRunActivities = harness.sentMessages.filter((m) => m.customType === "graft-activity");
-      expect(midRunActivities.length).toBeGreaterThan(0);
-      expect(
-        midRunActivities.some((m) =>
-          JSON.stringify(m.details ?? m.content).includes("read HANDOFF.md"),
-        ),
-      ).toBe(true);
-    } finally {
-      releaseStep2();
-    }
-
-    const res = await inputPromise;
-    expect(res).toEqual({ action: "handled" });
-    expect(harness.widgets.get("graft-live")).toBeUndefined();
-    expect(
-      harness.sentMessages.some(
-        (m) => m.customType === "graft-reply" && m.content === "Status check complete.",
+    // Branch 1 reads build.log (containing SECRET_BUILD_HASH_99142), then replies without quoting it
+    const fork1Args = {
+      current: { id: "first-scan", skills: [], messages: [1], reason: "read build.log" },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-f1", name: "fork", arguments: fork1Args }],
+        { stopReason: "toolUse" },
       ),
-    ).toBe(true);
+    });
+    await harness.registeredTools.get("fork")!.execute(
+      "tc-f1",
+      fork1Args,
+      undefined,
+      undefined,
+      harness.makeToolCtx([
+        makeMockAgentTool("read", () => "Artifact built: SECRET_BUILD_HASH_99142"),
+      ]),
+    );
+
+    // Branch 2 is forked with skills: [] (NOT listing "search") and recalls SECRET_BUILD_HASH_99142 via search()
+    const fork2Args = {
+      current: { id: "recall-hash", skills: [], messages: [1], reason: "find the build hash" },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-f2", name: "fork", arguments: fork2Args }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    const res2 = await harness.registeredTools.get("fork")!.execute(
+      "tc-f2",
+      fork2Args,
+      undefined,
+      undefined,
+      harness.makeToolCtx([makeMockAgentTool("read")]),
+    );
+    expect(res2.isError).toBe(false);
+    expect(branch2SearchOutput).toContain("SECRET_BUILD_HASH_99142");
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
-  it("cancels an in-flight foreground turn cleanly when Esc is pressed mid-run", async () => {
+  it("runs detached background branches concurrently via BACKGROUND HSMs, wakes main via graft-merge, enforces LONE_DETACHED, and supports stop()", async () => {
     const cwd = makeTempDir();
-
-    let resolveStep2Started!: () => void;
-    const step2Started = new Promise<void>((r) => {
-      resolveStep2Started = r;
+    let releaseB1!: () => void;
+    const b1Gate = new Promise<void>((r) => {
+      releaseB1 = r;
     });
-    let releaseFallback!: () => void;
-    const fallbackGate = new Promise<void>((r) => {
-      releaseFallback = r;
+    let releaseB2!: () => void;
+    const b2Gate = new Promise<void>((r) => {
+      releaseB2 = r;
     });
-    let abortedBySignal = false;
-    let branchCalls = 0;
 
     const harness = createMockHarness(cwd, (model, ctx, opts) => {
-      const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-      if (toolNames.has("fork")) {
-        const msg = makeAssistantMsg(
-          model,
-          [
-            {
-              type: "toolCall",
-              id: "fork-cancel-test",
-              name: "fork",
-              arguments: {
-                current: {
-                  id: "status-check",
-                  skills: [],
-                  messages: [1],
-                  reason: "long check",
-                  wake: false,
-                },
-              },
-            },
-          ],
-          { stopReason: "toolUse" },
-        );
-        return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-      }
-
-      branchCalls += 1;
-      if (branchCalls === 1) {
-        const msg = makeAssistantMsg(
-          model,
-          [{ type: "toolCall", id: "read-c1", name: "read", arguments: { path: "HANDOFF.md" } }],
-          { stopReason: "toolUse" },
-        );
-        return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-      }
-
-      const msg = makeAssistantMsg(model, [{ type: "text", text: "Should not finish" }]);
-      const abortMsg = makeAssistantMsg(model, [], {
-        stopReason: "aborted",
-        errorMessage: "Aborted",
-      });
+      const sys = ctx.systemPrompt ?? "";
+      const isB1 = sys.includes("id det-one");
+      const gate = isB1 ? b1Gate : b2Gate;
+      const reply = isB1 ? "Detached one result." : "Detached two result.";
+      const msg = makeAssistantMsg(model, [{ type: "text", text: reply }]);
+      const abortMsg = makeAssistantMsg(model, [], { stopReason: "aborted", errorMessage: "Aborted" });
       return {
         async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
           yield { type: "start", partial: msg };
-          resolveStep2Started();
+          let aborted = false;
           await new Promise<void>((resolve) => {
-            if (opts?.signal?.aborted) {
-              abortedBySignal = true;
-              resolve();
-              return;
-            }
             const onAbort = () => {
-              abortedBySignal = true;
+              aborted = true;
               resolve();
             };
             opts?.signal?.addEventListener("abort", onAbort, { once: true });
-            void fallbackGate.then(() => {
+            void gate.then(() => {
               opts?.signal?.removeEventListener("abort", onAbort);
               resolve();
             });
           });
-          if (abortedBySignal || opts?.signal?.aborted) {
+          if (aborted || opts?.signal?.aborted) {
             yield { type: "error", reason: "aborted", error: abortMsg };
             return;
           }
           yield { type: "done", reason: "stop", message: msg };
         },
         async result() {
-          return abortedBySignal ? abortMsg : msg;
+          return opts?.signal?.aborted ? abortMsg : msg;
         },
       };
     });
 
     graftExtension(harness.pi);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Run two parallel checks",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
 
-    const inputPromise = harness.emit("input", {
-      type: "input",
-      text: "run long status check",
-      source: "interactive",
-    }) as Promise<InputEventResult>;
+    // Lone detached branch is refused
+    const loneArgs = { detached: [{ id: "solo", skills: [], messages: [1], reason: "only one" }] };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-lone", name: "fork", arguments: loneArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    const loneRes = await harness.registeredTools.get("fork")!.execute(
+      "tc-lone",
+      loneArgs,
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+    expect(loneRes.isError).toBe(true);
+    expect(messageText(loneRes)).toContain(LONE_DETACHED);
 
-    try {
-      await step2Started;
-      await new Promise((r) => setTimeout(r, 15));
+    // Two detached branches start immediately and run concurrently
+    const detArgs = {
+      detached: [
+        { id: "det-one", skills: [], messages: [1], reason: "part one" },
+        { id: "det-two", skills: [], messages: [1], reason: "part two" },
+      ],
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-det", name: "fork", arguments: detArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    const detRes = await harness.registeredTools.get("fork")!.execute(
+      "tc-det",
+      detArgs,
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+    expect(detRes.isError).toBe(false);
+    expect(messageText(detRes)).toContain("det-one");
+    expect(messageText(detRes)).toContain("det-two");
+    expect(harness.statuses.get("graft")).toBe("graft: 2 detached");
 
-      const [listener] = [...harness.terminalListeners];
-      expect(listener).toBeDefined();
-      const consumed = listener("\x1b");
-      expect(consumed).toEqual({ consume: true });
-      expect(harness.notifications.some((n) => n.message.includes("Cancelling"))).toBe(true);
+    // Release det-one -> commits pointer-join and posts hidden graft-merge followUp wakeup!
+    releaseB1();
+    await new Promise((r) => setTimeout(r, 80));
 
-      // Must settle via Esc cancellation without needing fallbackGate
-      const res = await Promise.race([
-        inputPromise,
-        new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 1500)),
-      ]);
-      expect(res).toEqual({ action: "handled" });
-      expect(abortedBySignal).toBe(true);
-      expect(harness.widgets.get("graft-live")).toBeUndefined();
-      expect(harness.statuses.get("graft")).toBe("graft: idle");
-    } finally {
-      releaseFallback();
-      await inputPromise;
-      await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-    }
+    const mergeWake = harness.sentMessages.find((m) => m.customType === "graft-merge");
+    expect(mergeWake).toBeDefined();
+    expect(mergeWake?.display).toBe(false);
+    expect(mergeWake?.options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+    expect(String(mergeWake?.content)).toContain("det-one");
+
+    // Simulate Pi waking main with graft-merge -> must NOT duplicate a user turn, and context has det-one's reply!
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "custom",
+      message: {
+        role: "custom",
+        customType: "graft-merge",
+        content: mergeWake!.content,
+        display: false,
+        timestamp: 2000,
+      },
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+    const ctxAfterMerge = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const serialized = JSON.stringify(ctxAfterMerge.messages);
+    expect(serialized).toContain("Detached one result.");
+    expect(serialized).toContain("det-one merged.");
+    expect(serialized).not.toContain("Detached branch det-one merged");
+
+    // Stop det-two via the registered `stop` tool
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-stop-2", name: "stop", arguments: { ids: ["det-two"] } }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    const stopRes = await harness.registeredTools.get("stop")!.execute(
+      "tc-stop-2",
+      { ids: ["det-two"] },
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+    expect(stopRes.isError).toBe(false);
+    expect(messageText(stopRes)).toContain("stopped -> det-two");
+
+    releaseB2();
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
-  it("preserves Pi's live system prompt & active tools, lists Pi skills in /graft status & /graft skills, and routes /skill:<name> through Graft", async () => {
+  it("blocks non-stop sibling tools beside fork via tool_call and handles both [read, fork] and [fork, read] orderings", async () => {
+    const cwd = makeTempDir();
+    const harness = createMockHarness(cwd, (model) => {
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Branch succeeded." }]);
+      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Do work",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+
+    // Assistant emits [fork, read] in the same message
+    const mixedMsg = makeAssistantMsg(
+      harness.model,
+      [
+        {
+          type: "toolCall",
+          id: "tc-fork-mixed",
+          name: "fork",
+          arguments: { current: { id: "clean-b", skills: [], messages: [1], reason: "work" } },
+        },
+        {
+          type: "toolCall",
+          id: "tc-read-sibling",
+          name: "read",
+          arguments: { path: "README.md" },
+        },
+      ],
+      { stopReason: "toolUse" },
+    );
+    await harness.emit("message_end", { type: "message_end", message: mixedMsg });
+
+    // Sibling `read` is blocked by tool_call
+    const blockDecision = (await harness.emit("tool_call", {
+      type: "tool_call",
+      toolCallId: "tc-read-sibling",
+      toolName: "read",
+      input: { path: "README.md" },
+    })) as ToolCallEventResult;
+    expect(blockDecision).toEqual({ block: true, reason: "not executed: call fork on its own" });
+
+    // `stop` beside `fork` is NOT blocked
+    const stopAllowed = await harness.emit("tool_call", {
+      type: "tool_call",
+      toolCallId: "tc-stop-sibling",
+      toolName: "stop",
+      input: { ids: ["x"] },
+    });
+    expect(stopAllowed).toBeUndefined();
+
+    // Executing `fork` BEFORE `read`'s toolResult arrives still validates and commits cleanly!
+    const forkRes = await harness.registeredTools.get("fork")!.execute(
+      "tc-fork-mixed",
+      { current: { id: "clean-b", skills: [], messages: [1], reason: "work" } },
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+    expect(forkRes.isError).toBe(false);
+    expect(messageText(forkRes)).toContain("Branch succeeded.");
+
+    // Late message_end for blocked `read` is deduplicated cleanly
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-read-sibling",
+        toolName: "read",
+        content: [{ type: "text", text: "not executed: call fork on its own" }],
+        isError: true,
+        timestamp: Date.now(),
+      },
+    });
+
+    const ctxAfter = (await harness.emit("context", { type: "context", messages: [] })) as ContextEventResult;
+    const readResults = (ctxAfter.messages ?? []).filter(
+      (m: any) => m.role === "toolResult" && m.toolCallId === "tc-read-sibling",
+    );
+    expect(readResults).toHaveLength(1);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("cancels a running current branch cleanly when Pi's AbortSignal fires (Esc) and leaves SQLite rootTl valid", async () => {
+    const cwd = makeTempDir();
+    let resolveStarted!: () => void;
+    const branchStarted = new Promise<void>((r) => {
+      resolveStarted = r;
+    });
+    let abortedBySignal = false;
+
+    const harness = createMockHarness(cwd, (model, _ctx, opts) => {
+      const msg = makeAssistantMsg(model, [{ type: "text", text: "Should not finish" }]);
+      const abortMsg = makeAssistantMsg(model, [], { stopReason: "aborted", errorMessage: "Aborted" });
+      return {
+        async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
+          yield { type: "start", partial: msg };
+          resolveStarted();
+          await new Promise<void>((resolve) => {
+            if (opts?.signal?.aborted) {
+              abortedBySignal = true;
+              resolve();
+              return;
+            }
+            opts?.signal?.addEventListener(
+              "abort",
+              () => {
+                abortedBySignal = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          yield { type: "error", reason: "aborted", error: abortMsg };
+        },
+        async result() {
+          return abortMsg;
+        },
+      };
+    });
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Run slow branch",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+
+    const forkArgs = {
+      current: { id: "slow-cur", skills: [], messages: [1], reason: "take a while" },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-cancel-cur", name: "fork", arguments: forkArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+
+    const ac = new AbortController();
+    const forkPromise = harness.registeredTools.get("fork")!.execute(
+      "tc-cancel-cur",
+      forkArgs,
+      ac.signal,
+      undefined,
+      harness.makeToolCtx(),
+    );
+
+    await branchStarted;
+    ac.abort();
+
+    const forkRes = await Promise.race([
+      forkPromise,
+      new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 1500)),
+    ]);
+    expect(forkRes).not.toBe("timeout");
+    expect(abortedBySignal).toBe(true);
+    expect(harness.widgets.get("graft-live")).toBeUndefined();
+    expect(harness.statuses.get("graft")).toBe("graft: idle");
+
+    // Next turn works cleanly with a valid SQLite workingView
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: true });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Follow up after cancel",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+    const ctxAfterCancel = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const lastText = messageText(ctxAfterCancel.messages![ctxAfterCancel.messages!.length - 1]);
+    expect(lastText).toContain("Follow up after cancel");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("toggles /graft off and /graft on via setActiveTools, cancels compaction only when enabled, and lists discovered Pi skills", async () => {
     const cwd = makeTempDir();
     const skillDir = path.join(cwd, "mock-skills");
     const autoDir = path.join(skillDir, "orca-helper");
-    const manualDir = path.join(skillDir, "manual-deploy");
     fs.mkdirSync(autoDir, { recursive: true });
-    fs.mkdirSync(manualDir, { recursive: true });
-
     const autoSkillFile = path.join(autoDir, "SKILL.md");
     fs.writeFileSync(
       autoSkillFile,
@@ -1053,20 +1505,7 @@ description: Manage Orca worktrees and terminals.
 allowed-tools: Bash Read
 ---
 
-Use \`orca worktree ls\` to inspect active worktrees.
-`,
-    );
-
-    const manualSkillFile = path.join(manualDir, "SKILL.md");
-    fs.writeFileSync(
-      manualSkillFile,
-      `---
-name: manual-deploy
-description: Manual deployment runbook.
-disable-model-invocation: true
----
-
-Follow the signed release checklist step by step.
+Use \`orca worktree ls\`.
 `,
     );
 
@@ -1080,260 +1519,63 @@ Follow the signed release checklist step by step.
           disableModelInvocation: false,
           sourceInfo: { path: autoSkillFile, source: "local", scope: "user", origin: "top-level" },
         },
-        {
-          name: "manual-deploy",
-          description: "Manual deployment runbook.",
-          filePath: manualSkillFile,
-          baseDir: manualDir,
-          disableModelInvocation: true,
-          sourceInfo: { path: manualSkillFile, source: "local", scope: "user", origin: "top-level" },
-        },
       ],
       diagnostics: [],
     });
 
-    const piSystemPrompt =
-      "PI BASE SYSTEM PROMPT\n\n# Project Context\nAlways verify tests before finishing.\n\n<available_skills>orca-helper</available_skills>";
-    const capturedContexts: Context[] = [];
     const harness = createMockHarness(
       cwd,
-      (model, ctx) => {
-        capturedContexts.push(ctx);
-        const msg = makeAssistantMsg(model, [{ type: "text", text: "Handled inside Graft." }]);
+      (model) => {
+        const msg = makeAssistantMsg(model, [{ type: "text", text: "ok" }]);
         return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
       },
       {},
-      {
-        systemPrompt: piSystemPrompt,
-        activeTools: ["read", "bash"],
-      },
+      { activeTools: ["read", "bash"] },
     );
 
     graftExtension(harness.pi);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
 
-    // /graft status includes active Pi tools and Pi skill counts (zero synthetic coding skills)
-    const beforeStatus = harness.sentMessages.length;
-    await harness.commands.get("graft")!.handler("status", harness.ctx);
-    const statusText = String(harness.sentMessages[beforeStatus].content);
-    expect(statusText).toContain("Tools:** read, bash");
-    expect(statusText).toContain("1 Pi skill");
-    expect(statusText).toContain("1 manual-only");
-    expect(statusText).not.toContain("coding");
-
-    // /graft skills lists Pi catalog and manual-only skills cleanly without Coding skills section
-    const beforeSkills = harness.sentMessages.length;
-    await harness.commands.get("graft")!.handler("skills", harness.ctx);
-    const skillsText = String(harness.sentMessages[beforeSkills].content);
-    expect(skillsText).toContain("`orca-helper` (bash, read)");
-    expect(skillsText).toContain("`/skill:manual-deploy`");
-    expect(skillsText).not.toContain("Coding skills");
-
-    // /skill:orca-helper routes through Graft when enabled, preserving Pi's exact prompt and active tools
-    const autoRes = (await harness.emit("input", {
-      type: "input",
-      text: "/skill:orca-helper list worktrees",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(autoRes).toEqual({ action: "handled" });
-    expect(capturedContexts.length).toBeGreaterThanOrEqual(1);
-    const firstCtx = capturedContexts[0];
-    expect(firstCtx.systemPrompt!.startsWith(piSystemPrompt)).toBe(true);
-    expect(firstCtx.systemPrompt).toContain("orca-helper");
-    expect(firstCtx.systemPrompt).not.toContain("manual-deploy");
-    const mainToolNames = (firstCtx.tools ?? []).map((t) => t.name);
-    expect(mainToolNames).toEqual(expect.arrayContaining(["read", "bash", "fork", "stop", "search"]));
-    expect(mainToolNames).not.toContain("edit");
-    expect(mainToolNames).not.toContain("write");
-
-    const firstUserMsg = firstCtx.messages.find((m) => m.role === "user");
-    const firstUserText =
-      typeof firstUserMsg?.content === "string"
-        ? firstUserMsg.content
-        : (firstUserMsg?.content ?? [])
-            .filter((b): b is { type: "text"; text: string } => b.type === "text")
-            .map((b) => b.text)
-            .join("\n");
-    expect(firstUserText).toContain("orca-helper");
-    expect(firstUserText).toContain("list worktrees");
-
-    // /skill:manual-deploy inlines manual-only instructions and routes through Graft
-    const beforeManual = capturedContexts.length;
-    const manualRes = (await harness.emit("input", {
-      type: "input",
-      text: "/skill:manual-deploy staging",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(manualRes).toEqual({ action: "handled" });
-    const manualCtx = capturedContexts[beforeManual];
-    const lastUserMsg = [...manualCtx.messages].reverse().find((m) => m.role === "user");
-    const lastUserText =
-      typeof lastUserMsg?.content === "string"
-        ? lastUserMsg.content
-        : (lastUserMsg?.content ?? [])
-            .filter((b): b is { type: "text"; text: string } => b.type === "text")
-            .map((b) => b.text)
-            .join("\n");
-    expect(lastUserText).toContain("Follow the signed release checklist step by step.");
-    expect(lastUserText).toContain("staging");
-
-    // Unknown /skill:does-not-exist passes through to Pi
-    const unknownRes = (await harness.emit("input", {
-      type: "input",
-      text: "/skill:does-not-exist hello",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(unknownRes).toEqual({ action: "continue" });
-
-    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-  });
-
-  it("allows calling Pi tools directly on main without forcing a fork and formats skills: [] branch widgets cleanly", async () => {
-    const cwd = makeTempDir();
-    const branchWidgetSnapshots: Array<string[] | undefined> = [];
-    const piPrompt = "EXACT PI PROMPT WITH TOOLS";
-    let mainStep = 0;
-
-    const harness = createMockHarness(
-      cwd,
-      (model, ctx) => {
-        const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-        expect(ctx.systemPrompt!.startsWith(piPrompt)).toBe(true);
-        if (toolNames.has("fork")) {
-          mainStep += 1;
-          if (mainStep === 1) {
-            // Call Pi's read tool directly on main without forking!
-            const msg = makeAssistantMsg(
-              model,
-              [{ type: "toolCall", id: "main-read", name: "read", arguments: { path: "README.md" } }],
-              { stopReason: "toolUse" },
-            );
-            return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-          }
-          if (mainStep === 2) {
-            // Fork a plain current branch with skills: []
-            const msg = makeAssistantMsg(
-              model,
-              [
-                {
-                  type: "toolCall",
-                  id: "fork-plain",
-                  name: "fork",
-                  arguments: {
-                    current: {
-                      id: "plain-check",
-                      skills: [],
-                      messages: [1],
-                      reason: "run bash in isolated branch",
-                      wake: false,
-                    },
-                  },
-                },
-              ],
-              { stopReason: "toolUse" },
-            );
-            return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-          }
-          const msg = makeAssistantMsg(model, []);
-          return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
-        }
-
-        // Branch gets Pi's active tools directly
-        expect(toolNames.has("read")).toBe(true);
-        expect(toolNames.has("bash")).toBe(true);
-        const msg = makeAssistantMsg(model, [{ type: "text", text: "Done on plain branch." }]);
-        return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
-      },
-      {},
-      { systemPrompt: piPrompt, activeTools: ["read", "bash"] },
+    expect(harness.getActiveTools()).toEqual(
+      expect.arrayContaining(["read", "bash", "fork", "stop", "search"]),
     );
 
-    const origSetWidget = harness.ctx.ui.setWidget;
-    harness.ctx.ui.setWidget = ((key: string, content: any) => {
-      if (key === "graft-branches") {
-        branchWidgetSnapshots.push(Array.isArray(content) ? [...content] : undefined);
-      }
-      origSetWidget(key, content);
-    }) as any;
-
-    graftExtension(harness.pi);
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-
-    const res = (await harness.emit("input", {
-      type: "input",
-      text: "check readme then fork",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(res).toEqual({ action: "handled" });
-
-    // Direct tool call on main recorded with `[main]` label
-    const activities = harness.sentMessages
-      .filter((m) => m.customType === "graft-activity")
-      .map((m) => JSON.stringify(m.details ?? m.content))
-      .join("\n");
-    expect(activities).toContain("[main] read README.md -> ok");
-    expect(activities).toContain("fork -> plain-check (current)");
-    expect(activities).not.toContain("(current: )");
-
-    // Branch widget formatted as `[current]` rather than `[current: -]`
-    const branchWidgetLines = branchWidgetSnapshots
-      .filter((w): w is string[] => Array.isArray(w))
-      .flat()
-      .join("\n");
-    expect(branchWidgetLines).toContain("plain-check [current]");
-    expect(branchWidgetLines).not.toContain("[current: -]");
-
-    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
-  });
-
-  it("refuses a lone detached branch on main and starts it as current once main resends it", async () => {
-    const cwd = makeTempDir();
-    let mainStep = 0;
-    const seenResults: string[] = [];
-    const entry = { id: "solo", skills: [], messages: [1], reason: "do the one part" };
-
-    const harness = createMockHarness(cwd, (model, ctx) => {
-      const toolNames = new Set((ctx.tools ?? []).map((t) => t.name));
-      if (toolNames.has("fork")) {
-        mainStep += 1;
-        for (const m of ctx.messages ?? []) {
-          if ((m as any).role === "toolResult") {
-            seenResults.push(JSON.stringify((m as any).content));
-          }
-        }
-        const args: Record<string, any> | null = mainStep === 1 ? { detached: [entry] } : mainStep === 2 ? { current: { ...entry, wake: false } } : null;
-        if (args !== null) {
-          const msg = makeAssistantMsg(
-            model,
-            [{ type: "toolCall", id: `fork-${mainStep}`, name: "fork", arguments: args }],
-            { stopReason: "toolUse" },
-          );
-          return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
-        }
-        const msg = makeAssistantMsg(model, []);
-        return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
-      }
-      const msg = makeAssistantMsg(model, [{ type: "text", text: "Did the one part." }]);
-      return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+    // Compaction cancelled while enabled
+    expect(await harness.emit("session_before_compact", { type: "session_before_compact" })).toEqual({
+      cancel: true,
     });
 
-    graftExtension(harness.pi);
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-    const res = (await harness.emit("input", {
-      type: "input",
-      text: "do one thing",
-      source: "interactive",
-    })) as InputEventResult;
-    expect(res).toEqual({ action: "handled" });
+    // /graft skills lists discovered Pi skills
+    const beforeSkills = harness.sentMessages.length;
+    await harness.commands.get("graft")!.handler("skills", harness.ctx);
+    expect(String(harness.sentMessages[beforeSkills].content)).toContain("`orca-helper`");
 
-    expect(seenResults.join("\n")).toContain(LONE_DETACHED);
-    const activities = harness.sentMessages
-      .filter((m) => m.customType === "graft-activity")
-      .map((m) => JSON.stringify(m.details ?? m.content))
-      .join("\n");
-    expect(activities).toContain("fork -> solo (current)");
-    expect(activities).not.toContain("fork -> solo (detached");
+    // /graft off removes fork, stop, search from active tools & passes context/compaction through
+    await harness.commands.get("graft")!.handler("off", harness.ctx);
+    expect(harness.statuses.get("graft")).toBe("graft: off");
+    expect(harness.getActiveTools()).toEqual(["read", "bash"]);
+    expect(
+      await harness.emit("context", {
+        type: "context",
+        messages: [{ role: "user", content: "hi", timestamp: 1 }],
+      }),
+    ).toBeUndefined();
+    expect(await harness.emit("session_before_compact", { type: "session_before_compact" })).toBeUndefined();
+
+    // /graft on restores fork, stop, search
+    await harness.commands.get("graft")!.handler("on", harness.ctx);
+    expect(harness.statuses.get("graft")).toBe("graft: idle");
+    expect(harness.getActiveTools()).toEqual(
+      expect.arrayContaining(["read", "bash", "fork", "stop", "search"]),
+    );
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("parses --graft-min-branch-skills values cleanly", () => {
+    expect(parseMinBranchSkills(undefined)).toBe(2);
+    expect(parseMinBranchSkills("none")).toBeNull();
+    expect(parseMinBranchSkills("0")).toBeNull();
+    expect(parseMinBranchSkills("3")).toBe(3);
   });
 });

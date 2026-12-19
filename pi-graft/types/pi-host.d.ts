@@ -1,5 +1,5 @@
 /**
- * Ambient type declarations matching installed Pi v1.5.2 packages:
+ * Ambient type declarations matching installed Pi v1.10.0 packages:
  *   @earendil-works/pi-agent-core
  *   @earendil-works/pi-ai
  *   @earendil-works/pi-tui
@@ -400,9 +400,12 @@ declare module "@earendil-works/pi-tui" {
 
 declare module "@earendil-works/pi-coding-agent" {
   import type {
+    AgentMessage,
     AgentTool,
     AgentToolResult,
+    AgentToolUpdateCallback,
     ThinkingLevel,
+    ToolExecutionMode,
   } from "@earendil-works/pi-agent-core";
   import type {
     Api,
@@ -410,6 +413,7 @@ declare module "@earendil-works/pi-coding-agent" {
     AssistantMessageEventStream,
     Context,
     ImageContent,
+    JsonValue,
     Model,
     ModelsSimpleStreamOptions,
     TextContent,
@@ -501,12 +505,28 @@ declare module "@earendil-works/pi-coding-agent" {
     readonly theme: Theme;
   }
 
+  export interface SessionEntryBase {
+    type: string;
+    id: string;
+    parentId: string | null;
+    timestamp: string;
+  }
+
+  export interface SessionMessageEntry extends SessionEntryBase {
+    type: "message";
+    message: AgentMessage;
+  }
+
+  export type SessionEntry = SessionMessageEntry | (SessionEntryBase & Record<string, unknown>);
+
   export interface ReadonlySessionManager {
     getCwd(): string;
     getSessionDir(): string;
     getSessionId(): string;
     getSessionFile(): string | undefined;
     getSessionName(): string | undefined;
+    getBranch?(): SessionEntry[];
+    getEntries?(): SessionEntry[];
   }
 
   export class ModelRegistry {
@@ -546,8 +566,201 @@ declare module "@earendil-works/pi-coding-agent" {
     getSystemPrompt(): string;
   }
 
+  export interface ExecuteToolOptions {
+    signal?: AbortSignal;
+    onUpdate?: AgentToolUpdateCallback;
+  }
+
+  export interface AgentToolCallOutcome {
+    toolCall: { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };
+    result: AgentToolResult<any>;
+    isError: boolean;
+  }
+
+  export interface ExtensionToolContext extends ExtensionContext {
+    readonly tools: readonly AgentTool[];
+    executeTool(
+      name: string,
+      args: unknown,
+      options?: ExecuteToolOptions,
+    ): Promise<AgentToolCallOutcome>;
+  }
+
   export interface ExtensionCommandContext extends ExtensionContext {
     waitForIdle(): Promise<void>;
+  }
+
+  export interface ToolRenderResultOptions {
+    expanded: boolean;
+    isPartial: boolean;
+  }
+
+  export interface ToolRenderContext<TState = any, TArgs = any> extends KeybindingHints {
+    args: TArgs;
+    toolCallId: string;
+    invalidate: () => void;
+    lastComponent: Component | undefined;
+    state: TState;
+    cwd: string;
+    executionStarted: boolean;
+    argsComplete: boolean;
+    isPartial: boolean;
+    expanded: boolean;
+    showImages: boolean;
+    isError: boolean;
+    durationMs: number | undefined;
+    outputPad: number;
+  }
+
+  export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+
+  export interface ToolDefinition<
+    TParams extends Record<string, unknown> = Record<string, unknown>,
+    TDetails = unknown,
+    TState = any,
+  > {
+    name: string;
+    label: string;
+    description: string;
+    promptSnippet?: string;
+    promptGuidelines?: string[];
+    parameters: TParams;
+    renderShell?: "default" | "self";
+    prepareArguments?: (args: unknown) => any;
+    outputSchema?: Record<string, unknown>;
+    exposure?: ToolExposure;
+    defaultActive?: boolean;
+    executionMode?: ToolExecutionMode;
+    execute(
+      toolCallId: string,
+      params: any,
+      signal: AbortSignal | undefined,
+      onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
+      ctx: ExtensionToolContext,
+    ): Promise<AgentToolResult<TDetails>>;
+    renderCall?: (
+      args: any,
+      theme: Theme,
+      context: ToolRenderContext<TState, any>,
+    ) => Component;
+    renderResult?: (
+      result: AgentToolResult<TDetails>,
+      options: ToolRenderResultOptions,
+      theme: Theme,
+      context: ToolRenderContext<TState, any>,
+    ) => Component;
+  }
+
+  export interface BuildSystemPromptOptions {
+    customPrompt?: string;
+    forceSystemPrompt?: string;
+    selectedTools?: string[];
+    hiddenTools?: string[];
+    toolSnippets?: Record<string, string>;
+    toolGuidelines?: Record<string, string[]>;
+    promptGuidelines?: string[];
+    appendSystemPrompt?: string;
+    sections?: Record<string, string>;
+    cwd: string;
+    contextFiles?: Array<{ path: string; content: string }>;
+    skills?: Skill[];
+  }
+
+  export type NormalizedBuildSystemPromptOptions = BuildSystemPromptOptions & {
+    selectedTools: string[];
+    hiddenTools: string[];
+    toolSnippets: Record<string, string>;
+    toolGuidelines: Record<string, string[]>;
+    promptGuidelines: string[];
+    appendSystemPrompt: string;
+    sections: Record<string, string>;
+    contextFiles: Array<{ path: string; content: string }>;
+    skills: Skill[];
+  };
+
+  export interface SessionBeforeCompactEvent {
+    type: "session_before_compact";
+    preparation: unknown;
+    branchEntries: SessionEntry[];
+    customInstructions?: string;
+    reason: "manual" | "threshold" | "overflow";
+    willRetry: boolean;
+    signal: AbortSignal;
+  }
+
+  export interface SessionBeforeCompactResult {
+    cancel?: boolean;
+    compaction?: unknown;
+  }
+
+  export interface ContextEvent {
+    type: "context";
+    messages: AgentMessage[];
+  }
+
+  export interface ContextEventResult {
+    messages?: AgentMessage[];
+  }
+
+  interface BeforeAgentStartEventBase {
+    type: "before_agent_start";
+    readonly systemPrompt: string;
+    systemPromptOptions: NormalizedBuildSystemPromptOptions;
+  }
+
+  export interface BeforeAgentStartUserEvent extends BeforeAgentStartEventBase {
+    messageType: "user";
+    prompt: string;
+    images?: ImageContent[];
+  }
+
+  export interface BeforeAgentStartCustomEvent extends BeforeAgentStartEventBase {
+    messageType: "custom";
+    message: CustomMessage;
+  }
+
+  export type BeforeAgentStartEvent = BeforeAgentStartUserEvent | BeforeAgentStartCustomEvent;
+
+  export interface BeforeAgentStartEventResult {
+    message?: Pick<CustomMessage, "customType" | "content" | "display" | "details">;
+    systemPrompt?: string;
+  }
+
+  export interface AgentStartEvent {
+    type: "agent_start";
+  }
+
+  export interface AgentEndEvent {
+    type: "agent_end";
+    messages: AgentMessage[];
+  }
+
+  export interface AgentSettledEvent {
+    type: "agent_settled";
+    aborted: boolean;
+  }
+
+  export interface MessageEndEvent {
+    type: "message_end";
+    message: AgentMessage;
+  }
+
+  export interface MessageEndEventResult {
+    message?: AgentMessage;
+  }
+
+  export interface ToolCallEvent {
+    type: "tool_call";
+    toolCallId: string;
+    parentToolCallId?: string;
+    toolName: string;
+    input: Record<string, unknown>;
+  }
+
+  export interface ToolCallEventResult {
+    block?: boolean;
+    reason?: string;
+    terminate?: boolean;
   }
 
   export interface SessionStartEvent {
@@ -684,7 +897,24 @@ declare module "@earendil-works/pi-coding-agent" {
 
   export interface ExtensionAPI {
     on(event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
+    on(
+      event: "session_before_compact",
+      handler: ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>,
+    ): () => void;
     on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
+    on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): () => void;
+    on(
+      event: "before_agent_start",
+      handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>,
+    ): () => void;
+    on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): () => void;
+    on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): () => void;
+    on(event: "agent_settled", handler: ExtensionHandler<AgentSettledEvent>): () => void;
+    on(
+      event: "message_end",
+      handler: ExtensionHandler<MessageEndEvent, MessageEndEventResult>,
+    ): () => void;
+    on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
     on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
     on(
       event: "thinking_level_select",
@@ -692,6 +922,11 @@ declare module "@earendil-works/pi-coding-agent" {
     ): () => void;
     on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): () => void;
 
+    registerTool<
+      TParams extends Record<string, unknown> = Record<string, unknown>,
+      TDetails = unknown,
+      TState = any,
+    >(tool: ToolDefinition<TParams, TDetails, TState>): void;
     registerCommand(name: string, options: Omit<RegisteredCommand, "name">): void;
     registerShortcut(
       shortcut: KeyId,
@@ -721,6 +956,7 @@ declare module "@earendil-works/pi-coding-agent" {
     ): void;
     appendEntry<T = unknown>(customType: string, data?: T): void;
     getActiveTools(): string[];
+    setActiveTools?(toolNames: string[]): void;
     getSettings(): Settings;
     getCommands(): SlashCommandInfo[];
     getThinkingLevel(): ThinkingLevel;

@@ -15,6 +15,16 @@ export {
   userMessage,
   type GraftConfig,
 } from "./agent.js";
+export {
+  PiGraftBridge,
+  type DetachedJoinNotification,
+  type LiveBranchEntry,
+  type PiForkExecutionResult,
+  type PiGraftBridgeOptions,
+  type PiSearchExecutionResult,
+  type PiStopExecutionResult,
+  type SpawnedBranchSummary,
+} from "./bridge.js";
 export * as callsites from "./callsites.js";
 export {
   createPiCodingTools,

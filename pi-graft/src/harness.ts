@@ -748,6 +748,7 @@ export interface HostOptions {
   tools?: readonly GraftTool[];
   baseTools?: readonly string[];
   allowEmptySkills?: boolean;
+  alwaysGrantSearch?: boolean;
   catalogSkills?: readonly string[] | null;
   trace?: (line: string) => void;
   maxSteps?: number;
@@ -777,9 +778,10 @@ export class Host implements MachineHost {
   readonly minBranchSkillsToFork: number | null;
   readonly persona: string | (() => string);
   readonly provider: Provider;
-  readonly tools: Record<string, GraftTool>;
-  readonly baseTools: readonly string[];
+  private _tools: Record<string, GraftTool>;
+  private _baseTools: readonly string[];
   readonly allowEmptySkills: boolean;
+  readonly alwaysGrantSearch: boolean;
   readonly catalogSkills: ReadonlySet<string> | null;
   readonly machines: Machines;
   readonly trace: (line: string) => void;
@@ -823,9 +825,10 @@ export class Host implements MachineHost {
     this.minBranchSkillsToFork = minSkills;
     this.persona = options.persona ?? BASE_SYSTEM;
     this.provider = options.provider;
-    this.tools = byName(options.tools ?? []);
-    this.baseTools = options.baseTools ? [...new Set(options.baseTools)] : [];
-    this.allowEmptySkills = options.allowEmptySkills ?? this.baseTools.length > 0;
+    this._tools = byName(options.tools ?? []);
+    this._baseTools = options.baseTools ? [...new Set(options.baseTools)] : [];
+    this.allowEmptySkills = options.allowEmptySkills ?? this._baseTools.length > 0;
+    this.alwaysGrantSearch = options.alwaysGrantSearch ?? false;
     this.catalogSkills =
       options.catalogSkills !== undefined && options.catalogSkills !== null
         ? new Set(options.catalogSkills)
@@ -854,6 +857,57 @@ export class Host implements MachineHost {
     this._onTextDelta = options.onTextDelta;
     this._onThinkingDelta = options.onThinkingDelta;
     this._onBranchEvent = options.onBranchEvent;
+  }
+
+  get tools(): Record<string, GraftTool> {
+    return this._tools;
+  }
+
+  get baseTools(): readonly string[] {
+    return this._baseTools;
+  }
+
+  /**
+   * Dynamically replace the active workspace base tools (e.g. from Pi's live
+   * `ExtensionToolContext.tools`, including third-party extension and MCP tools)
+   * while preserving any non-base custom skill tools.
+   */
+  setRuntimeTools(tools: readonly GraftTool[], baseToolNames?: readonly string[]): void {
+    const incoming = byName(tools);
+    const nextTools: Record<string, GraftTool> = { ...this._tools };
+    for (const oldBase of this._baseTools) {
+      if (!Object.prototype.hasOwnProperty.call(incoming, oldBase)) {
+        delete nextTools[oldBase];
+      }
+    }
+    Object.assign(nextTools, incoming);
+    this._tools = nextTools;
+    this._baseTools = baseToolNames
+      ? [...new Set(baseToolNames)]
+      : [...new Set(tools.map((t) => t.name))];
+  }
+
+  emitBranchEvent(ev: BranchLifecycleEvent): void {
+    this._onBranchEvent?.(ev);
+  }
+
+  storeBlocks(tl: string, blocks: readonly ContentBlock[]): void {
+    this._storeBlocks(tl, blocks);
+  }
+
+  storeResults(tl: string, results: readonly ToolResultRecord[]): void {
+    this._storeResults(tl, results);
+  }
+
+  missingResults(
+    tl: string,
+    known: Record<string, [string, boolean]> | null = null,
+  ): ToolResultRecord[] {
+    return this._missingResults(tl, known);
+  }
+
+  runningNote(running: readonly string[]): string {
+    return this._runningNote(running);
   }
 
   role(tl: string): string {
@@ -1494,7 +1548,7 @@ export class Host implements MachineHost {
     return out;
   }
 
-  system(tl: string): string {
+  graftInstructions(tl: string): string {
     const names = this.store.skillsFor(tl).map((s) => s.name);
     const tlRow = this.store.timeline(tl);
     const isRoot = tlRow === null || tlRow.source_id === null;
@@ -1535,7 +1589,7 @@ export class Host implements MachineHost {
         .filter(Boolean)
         .join("\n\n");
     }
-    const parts = [this._resolvePersona(), instr];
+    const parts = [instr];
     const name = this.store.nameOf(tl);
     if (name !== null) {
       parts.push(`This branch of yours has the id ${name}.`);
@@ -1550,6 +1604,10 @@ export class Host implements MachineHost {
       }
     }
     return parts.filter(Boolean).join("\n\n");
+  }
+
+  system(tl: string): string {
+    return [this._resolvePersona(), this.graftInstructions(tl)].filter(Boolean).join("\n\n");
   }
 
   search(tl: string, rawInput: unknown): [string, boolean] {
@@ -2856,6 +2914,10 @@ export class Host implements MachineHost {
   private _resolveBranchSkills(requested: readonly string[], focus: boolean): [string[], boolean] {
     const linked = [...requested];
     const seen = new Set(linked);
+    if (this.alwaysGrantSearch && !seen.has("search") && this.store.skillNames().includes("search")) {
+      linked.push("search");
+      seen.add("search");
+    }
     let canFork = false;
     while (true) {
       const caps = linked.filter((s) => !BUILTIN_SET.has(s) && s !== "search");

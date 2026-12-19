@@ -190,7 +190,8 @@ FORK. \`fork(current={...}, detached=[{...}, ...])\` starts every branch it name
 - \`skills\` (optional, default \`[]\`): catalog skill names whose full instructions should be loaded
   into the branch (never \`fork\`, \`merge\`, or \`detached\`). Pass \`["<skill-name>"]\` to load a
   Pi skill's full instructions, or omit / pass \`[]\` for a plain branch with your active workspace
-  tools. Include \`"search"\` only when the branch needs to search prior merged history.
+  tools. Both main and every forked branch automatically hold \`search(query, limit?, scope?)\` to
+  recall out-of-view history or merged branch outputs — never run \`sqlite3\` on \`.graft/sessions.db\`.
 - \`messages\`: integer row ids from your messages above that the branch starts from (user messages
   carry a \`[#id]\` prefix; previous assistant message ids appear in the harness note above the
   next user message; never echo \`[#id]\` or harness notes in your own replies). May be empty when
@@ -220,17 +221,19 @@ MERGE. Every branch merges back into main when its turn ends:
 `;
 
 export const COEXIST_JOIN_INSTRUCTIONS = `You are on a \`current\` branch of yourself for one turn, talking directly to the user, with all
-of your active workspace tools (plus any linked skills listed here).
+of your active workspace tools, \`search(query, limit?, scope?)\` (plus any linked skills listed here).
 - Do the part described in your fork \`reason\` above (or the messages above).
+- If you need an out-of-view detail or an earlier merged branch's tool output, call \`search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
 - End your turn with your reply to the user; ending your turn (or calling \`merge(reason?)\`)
   merges this branch back into main. The user never sees \`merge(reason)\`.
 `;
 
 export const COEXIST_BACKGROUND_INSTRUCTIONS = `You are on a \`detached\` branch of yourself working out of sight, with all of your active
-workspace tools (plus any linked skills listed here). Nothing you write reaches the user, and you
+workspace tools, \`search(query, limit?, scope?)\` (plus any linked skills listed here). Nothing you write reaches the user, and you
 cannot ask them questions.
 - Do the part described in your fork \`reason\` above (or the messages above). Choose sensible
   defaults rather than asking questions.
+- If you need an out-of-view detail or an earlier merged branch's tool output, call \`search\` directly (never run \`sqlite3\` against \`.graft/sessions.db\`).
 - Write your complete result as your final reply (what you did, found, or assumed); this becomes
   your memory on main when merged. Ending your turn (or calling \`merge(reason?)\`) merges this
   branch back into main.
@@ -398,22 +401,21 @@ export const SEARCH_TOOL: ToolDefinition = {
   ),
 };
 
-export const SEARCH_INSTRUCTIONS = `You hold \`search(query, limit?, scope?)\`, which runs full-text search over out-of-view committed
-messages and merged branches' raw tool outputs across sessions in this project store (pass
-\`scope="session"\` to restrict to the current session; rows already in your current view,
-still-running branches, and withdrawn messages are excluded).
+export const SEARCH_INSTRUCTIONS = `Both main and forked branches can hold \`search(query, limit?, scope?)\`, which runs full-text search
+over out-of-view committed messages and merged branches' raw tool outputs across sessions in this
+project store (pass \`scope="session"\` to restrict to the current session; rows already in your
+current view, still-running branches, and withdrawn messages are excluded).
 - ONLY call \`search\` when you are missing a specific fact, identifier, quote, or tool output that
   is NOT already visible in your messages above. Never call \`search\` to double-check things you can
   already see.
+- NEVER query \`.graft/sessions.db\` via \`bash\` / \`sqlite3\` — always use the \`search\` tool instead.
 - Hits from prior sessions are labeled with their session id and date — treat older sessions as
   historical context and verify against current files before assuming code hasn't changed.
 - Make one short query per fact (2-3 specific keywords like \`ERR-8492\` or \`14.7 cpu_pct\`), not one
   long query combining unrelated topics.
 - On main: when a request needs a detail from an earlier merged branch's tool output (or a prior
-  session) that is NOT visible in your messages above, either call \`search\` directly (if no other
-  skill is needed) or include \`"search"\` in that branch's \`skills\` (for example
-  \`skills=["<skill>", "search"]\`) so the branch can search merged outputs without re-running expensive
-  tools. Do not attach \`search\` to branches when everything they need is already visible in \`messages\`.
+  session) that is NOT visible in your messages above, call \`search\` directly (or let the forked
+  branch call \`search\`, passing \`"search"\` in \`skills\` if branches do not inherit it automatically).
 `;
 
 export const SEARCH_SKILL: Skill = {
