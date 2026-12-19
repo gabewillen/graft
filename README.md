@@ -47,6 +47,23 @@ The optional `jev` extra installs the TypeSafe SDK used by the Jev seeder: `uv a
 
 ## Quickstart
 
+### Pi Extension (`pi-graft`)
+
+Install Graft directly into [Pi](https://github.com/earendil-works/pi) as a package:
+
+```bash
+pi install git:github.com/gabewillen/graft
+# or pin to a branch:
+pi install git:github.com/gabewillen/graft@pi-graft
+
+# or run ephemerally / from a local clone:
+pi -e git:github.com/gabewillen/graft
+pi install ./pi-graft
+pi -e ./pi-graft
+```
+
+See [pi-graft/README.md](pi-graft/README.md) for flags, slash commands, and architecture.
+
 ### Coding Agent (Toad TUI / ACP & Terminal REPL)
 
 graft ships a workspace-confined coding agent (`explore`, `code`, `shell`, plus `search`) with both an **ACP (Agent Client Protocol)** stdio server (for [Toad](https://github.com/batrachianai/toad), Zed, etc.) and a built-in terminal REPL:

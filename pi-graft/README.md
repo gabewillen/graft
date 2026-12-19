@@ -8,16 +8,26 @@
 
 ## Quick Start
 
-Run Pi with the local `pi-graft` extension:
+Install directly from GitHub as a Pi package:
 
 ```bash
-pi -e ./pi-graft
+pi install git:github.com/gabewillen/graft
+# or pin to the pi-graft branch:
+pi install git:github.com/gabewillen/graft@pi-graft
 ```
 
-Or install it into Pi as a package:
+Or try it ephemerally without installing:
+
+```bash
+pi -e git:github.com/gabewillen/graft
+```
+
+From a local clone:
 
 ```bash
 pi install ./pi-graft
+# or load directly:
+pi -e ./pi-graft
 ```
 
 ---

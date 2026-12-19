@@ -1,7 +1,13 @@
 {
   "name": "pi-graft",
   "version": "0.1.0",
+  "description": "Graft for Pi: branch and deterministically pointer-join conversations inside Pi while preserving Pi's prompt and tools.",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gabewillen/graft.git"
+  },
   "keywords": [
     "pi-package"
   ],
