@@ -317,12 +317,13 @@ export default function graftExtension(pi: ExtensionAPI): void {
     if (!target) {
       return;
     }
-    if (!enabled || activeBranches.size === 0) {
+    const detached = [...activeBranches.values()].filter((b) => b.mode === "detached");
+    if (!enabled || detached.length === 0) {
       target.ui.setWidget("graft-branches", undefined);
       return;
     }
-    const lines: string[] = ["Graft branches:"];
-    for (const b of activeBranches.values()) {
+    const lines: string[] = ["Graft detached branches:"];
+    for (const b of detached) {
       const modeLabel = b.skills.length > 0 ? `${b.mode}: ${b.skills.join(",")}` : b.mode;
       const toolStr = b.activeTool ? ` — ${b.activeTool}` : "";
       lines.push(`  • ${b.name} [${modeLabel}]${toolStr}`);
@@ -399,27 +400,18 @@ export default function graftExtension(pi: ExtensionAPI): void {
     return lines;
   }
 
-  function updateLiveWidget(ctx?: ExtensionContext | null): void {
-    const target = ctx ?? currentCtx;
-    if (!target) {
-      return;
-    }
+  function pushLiveUpdate(): void {
     if (!enabled || (!currentBranchBusy && !liveText)) {
-      target.ui.setWidget("graft-live", undefined);
       return;
     }
-    const lines = buildLiveLines();
-    target.ui.setWidget("graft-live", lines, { placement: "aboveEditor" });
-    activeForkUpdate?.(lines.join("\n"));
+    activeForkUpdate?.(buildLiveLines().join("\n"));
   }
 
-  function clearLiveWidget(ctx?: ExtensionContext | null): void {
+  function resetLiveState(): void {
     liveText = "";
     liveThinking = "";
     liveStep = 0;
     recentTools = [];
-    const target = ctx ?? currentCtx;
-    target?.ui.setWidget("graft-live", undefined);
   }
 
   function postInfo(markdown: string): void {
@@ -443,18 +435,22 @@ export default function graftExtension(pi: ExtensionAPI): void {
       }
       if (!isDetached && currentBranchBusy) {
         recordRecentTool("start", ev.toolUseId, ev.summary);
-        updateLiveWidget();
+        pushLiveUpdate();
       }
-      updateBranchWidget();
+      if (isDetached) {
+        updateBranchWidget();
+      }
     } else {
       if (branchInfo && branchInfo.activeTool === ev.summary) {
         branchInfo.activeTool = undefined;
       }
       if (!isDetached && currentBranchBusy) {
         recordRecentTool("end", ev.toolUseId, ev.summary, ev.isError, ev.durationMs);
-        updateLiveWidget();
+        pushLiveUpdate();
       }
-      updateBranchWidget();
+      if (isDetached) {
+        updateBranchWidget();
+      }
     }
   }
 
@@ -464,7 +460,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
     liveLabel = ev.branchName || ev.timeline;
     liveText += ev.delta;
-    updateLiveWidget();
+    pushLiveUpdate();
   }
 
   function onThinkingDelta(ev: ThinkingDeltaEvent): void {
@@ -473,7 +469,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
     liveLabel = ev.branchName || ev.timeline;
     liveThinking += ev.delta;
-    updateLiveWidget();
+    pushLiveUpdate();
   }
 
   function onBranchEvent(ev: BranchLifecycleEvent): void {
@@ -498,7 +494,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
       liveStep = typeof ev.step === "number" && ev.step > 0 ? ev.step : liveStep + 1;
       liveText = "";
       liveThinking = "";
-      updateLiveWidget();
+      pushLiveUpdate();
     } else if (ev.type === "tool_activity" && ev.timeline && ev.phase && ev.summary) {
       const branchInfo = activeBranches.get(ev.timeline);
       const isDetached = ev.kind === "background" || branchInfo?.mode === "detached";
@@ -509,18 +505,22 @@ export default function graftExtension(pi: ExtensionAPI): void {
         }
         if (!isDetached && currentBranchBusy) {
           recordRecentTool("start", toolId, ev.summary);
-          updateLiveWidget();
+          pushLiveUpdate();
         }
-        updateBranchWidget();
+        if (isDetached) {
+          updateBranchWidget();
+        }
       } else {
         if (branchInfo && branchInfo.activeTool === ev.summary) {
           branchInfo.activeTool = undefined;
         }
         if (!isDetached && currentBranchBusy) {
           recordRecentTool("end", toolId, ev.summary, ev.isError, ev.durationMs);
-          updateLiveWidget();
+          pushLiveUpdate();
         }
-        updateBranchWidget();
+        if (isDetached) {
+          updateBranchWidget();
+        }
       }
     }
   }
@@ -554,7 +554,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     };
     extraDirSkills = [];
     activeWorkspaceTools = [];
-    clearLiveWidget();
+    resetLiveState();
     updateBranchWidget();
     currentCtx?.ui.setStatus("graft", undefined);
 
@@ -639,7 +639,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
               });
             }
           : null;
-        updateLiveWidget(ctx);
+        pushLiveUpdate();
         updateStatus(ctx);
       }
 
@@ -667,7 +667,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
       } finally {
         currentBranchBusy = false;
         activeForkUpdate = null;
-        clearLiveWidget(ctx);
+        resetLiveState();
         updateBranchWidget(ctx);
         updateStatus(ctx);
       }
@@ -1097,7 +1097,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
     currentBranchBusy = false;
     activeForkUpdate = null;
-    clearLiveWidget(ctx);
+    resetLiveState();
     updateBranchWidget(ctx);
     updateStatus(ctx);
   });
@@ -1109,7 +1109,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     }
     currentBranchBusy = false;
     activeForkUpdate = null;
-    clearLiveWidget(ctx);
+    resetLiveState();
     updateBranchWidget(ctx);
     updateStatus(ctx);
   });
@@ -1204,7 +1204,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
       if (sub === "off") {
         enabled = false;
         syncActiveGraftTools(false);
-        clearLiveWidget(ctx);
+        resetLiveState();
         updateBranchWidget(ctx);
         updateStatus(ctx);
         ctx.ui.notify("Graft mode disabled (using vanilla Pi).", "info");

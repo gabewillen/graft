@@ -599,7 +599,8 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
   it("registers tools/flags/commands without hijacking pi.on('input'), runs a current branch with live progress, and projects pointer-joined main context", async () => {
     const cwd = makeTempDir();
     const dbFile = path.join(cwd, "custom.db");
-    const widgetSnapshots: Array<string[] | undefined> = [];
+    const graftLiveWidgetCalls: Array<string[] | undefined> = [];
+    const graftBranchesNonEmptySnapshots: string[][] = [];
     const partialUpdates: string[] = [];
 
     let resolveStep2Started!: () => void;
@@ -683,7 +684,10 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     const origSetWidget = harness.ctx.ui.setWidget;
     harness.ctx.ui.setWidget = ((key: string, content: any) => {
       if (key === "graft-live") {
-        widgetSnapshots.push(Array.isArray(content) ? [...content] : undefined);
+        graftLiveWidgetCalls.push(Array.isArray(content) ? [...content] : undefined);
+      }
+      if (key === "graft-branches" && Array.isArray(content) && content.length > 0) {
+        graftBranchesNonEmptySnapshots.push([...content]);
       }
       origSetWidget(key, content);
     }) as any;
@@ -783,13 +787,19 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       await step2Started;
       await new Promise((r) => setTimeout(r, 15));
 
-      const midRunWidget = harness.widgets.get("graft-live");
-      expect(midRunWidget).toBeDefined();
-      expect(midRunWidget![0]).toContain("status-check");
-      expect(midRunWidget![0]).toContain("step 2");
-      expect(midRunWidget!.join("\n")).toContain("Summarizing HANDOFF findings");
-      expect(midRunWidget!.join("\n")).toContain("read HANDOFF.md");
+      // Live progress streams strictly to the native `fork` tool card via onUpdate
       expect(partialUpdates.length).toBeGreaterThan(0);
+      const latestUpdate = partialUpdates[partialUpdates.length - 1];
+      expect(latestUpdate).toContain("status-check");
+      expect(latestUpdate).toContain("step 2");
+      expect(latestUpdate).toContain("Summarizing HANDOFF findings");
+      expect(latestUpdate).toContain("read HANDOFF.md");
+
+      // Neither `graft-live` nor `graft-branches` is rendered during a current-only branch
+      expect(graftLiveWidgetCalls).toHaveLength(0);
+      expect(harness.widgets.get("graft-live")).toBeUndefined();
+      expect(harness.widgets.get("graft-branches")).toBeUndefined();
+      expect(graftBranchesNonEmptySnapshots).toHaveLength(0);
     } finally {
       releaseStep2();
     }
@@ -798,7 +808,9 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(forkResult.isError).toBe(false);
     expect(forkResult.terminate).toBeUndefined();
     expect(messageText(forkResult)).toContain("Checked HANDOFF.md: all tests green.");
+    expect(graftLiveWidgetCalls).toHaveLength(0);
     expect(harness.widgets.get("graft-live")).toBeUndefined();
+    expect(graftBranchesNonEmptySnapshots).toHaveLength(0);
 
     // Renderers smoke check
     const callComp = forkTool.renderCall!(
@@ -997,6 +1009,15 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
       return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
     });
 
+    const graftBranchesSnapshots: string[][] = [];
+    const origSetWidget = harness.ctx.ui.setWidget;
+    harness.ctx.ui.setWidget = ((key: string, content: any) => {
+      if (key === "graft-branches" && Array.isArray(content)) {
+        graftBranchesSnapshots.push([...content]);
+      }
+      origSetWidget(key, content);
+    }) as any;
+
     graftExtension(harness.pi);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     await harness.emit("before_agent_start", {
@@ -1042,6 +1063,13 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
 
     expect(invoked).toContain("web_search:pi extensions");
     expect(invoked).toContain("mcp__docs__lookup:hsm");
+    // `graft-branches` only ever lists detached branches, never `current` branches
+    expect(graftBranchesSnapshots.length).toBeGreaterThan(0);
+    for (const snap of graftBranchesSnapshots) {
+      const rendered = snap.join("\n");
+      expect(rendered).toContain("det-mcp");
+      expect(rendered).not.toContain("cur-web");
+    }
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
@@ -1245,10 +1273,19 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(messageText(detRes)).toContain("det-one");
     expect(messageText(detRes)).toContain("det-two");
     expect(harness.statuses.get("graft")).toBe("graft: 2 detached");
+    const twoDetWidget = harness.widgets.get("graft-branches");
+    expect(twoDetWidget).toBeDefined();
+    expect(twoDetWidget!.join("\n")).toContain("det-one");
+    expect(twoDetWidget!.join("\n")).toContain("det-two");
 
     // Release det-one -> commits pointer-join and posts hidden graft-merge followUp wakeup!
     releaseB1();
     await new Promise((r) => setTimeout(r, 80));
+
+    const oneDetWidget = harness.widgets.get("graft-branches");
+    expect(oneDetWidget).toBeDefined();
+    expect(oneDetWidget!.join("\n")).not.toContain("det-one");
+    expect(oneDetWidget!.join("\n")).toContain("det-two");
 
     const mergeWake = harness.sentMessages.find((m) => m.customType === "graft-merge");
     expect(mergeWake).toBeDefined();
@@ -1299,6 +1336,8 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(messageText(stopRes)).toContain("stopped -> det-two");
 
     releaseB2();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(harness.widgets.get("graft-branches")).toBeUndefined();
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
@@ -1470,6 +1509,7 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
     expect(forkRes).not.toBe("timeout");
     expect(abortedBySignal).toBe(true);
     expect(harness.widgets.get("graft-live")).toBeUndefined();
+    expect(harness.widgets.get("graft-branches")).toBeUndefined();
     expect(harness.statuses.get("graft")).toBe("graft: idle");
 
     // Next turn works cleanly with a valid SQLite workingView
