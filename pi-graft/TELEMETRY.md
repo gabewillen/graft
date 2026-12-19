@@ -53,13 +53,14 @@ The following MUST NEVER appear on any span or metric attribute:
 |---|---|---|---|---:|
 | `graft.fork.count` | Counter | `{forks}` | `graft.timeline_kind` (3) × `graft.outcome` (4) | 12 |
 | `graft.join.count` | Counter | `{joins}` | `graft.timeline_kind` (3) × `graft.join_reason` (4) × `graft.outcome` (4) | 48 |
+| `graft.steer.count` | Counter | `{steers}` | `graft.timeline_kind` (3) | 3 |
 | `graft.tool.calls` | Counter | `{calls}` | `graft.tool_kind` (5) × `graft.outcome` (4) | 20 |
 | `graft.tool.duration_ms` | Histogram | `ms` | `graft.tool_kind` (5) × `graft.outcome` (4) | 20 |
 | `graft.compaction.count` | Counter | `{compactions}` | `graft.compaction_mode` (2) × `graft.outcome` (4) | 8 |
 | `graft.search.count` | Counter | `{searches}` | `graft.outcome` (4) | 4 |
 | `graft.db.tx.count` | Counter | `{transactions}` | `graft.outcome` (4) | 4 |
 
-**Total bounded metric series ceiling:** ≤ 116 time series across the entire package, completely independent of user count, session count, branch count, repository size, or tool catalog size.
+**Total bounded metric series ceiling:** ≤ 119 time series across the entire package, completely independent of user count, session count, branch count, repository size, or tool catalog size.
 
 ---
 

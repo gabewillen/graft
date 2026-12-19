@@ -125,8 +125,9 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
   };
 });
 
+import { Store, validate } from "../src/db.js";
 import graftExtension, { parseMinBranchSkills } from "../src/extension.js";
-import { LONE_DETACHED } from "../src/harness.js";
+import { LONE_DETACHED, SKIPPED_STEERED } from "../src/harness.js";
 
 const cleanupDirs: string[] = [];
 
@@ -694,8 +695,18 @@ describe("graftExtension (native Pi lifecycle & tool composition)", () => {
 
     graftExtension(harness.pi);
 
-    // NO input hijack handler registered!
-    expect(harness.handlers.get("input")).toBeUndefined();
+    // `input` handler only intercepts `steer` while a `current` branch is active; idle prompts pass straight through
+    expect(
+      await harness.emit("input", { type: "input", text: "hello", source: "interactive" }),
+    ).toEqual({ action: "continue" });
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "steer idle",
+        source: "interactive",
+        streamingBehavior: "steer",
+      }),
+    ).toEqual({ action: "continue" });
 
     // Real Pi tools, flags, commands registered
     expect([...harness.registeredTools.keys()].sort()).toEqual([
@@ -1704,6 +1715,480 @@ Use \`orca worktree ls\`.
     );
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("steers an active current branch mid-tool batch, skips remaining tools, shows live steer UI, and merges steer + reply into valid main SQLite view", async () => {
+    const cwd = makeTempDir();
+    const dbFile = path.join(cwd, "steer-mid-tool.db");
+    const partialUpdates: string[] = [];
+    const executedTools: string[] = [];
+    const capturedBranchContexts: Context[] = [];
+
+    let resolveToolAStarted!: () => void;
+    const toolAStarted = new Promise<void>((r) => {
+      resolveToolAStarted = r;
+    });
+    let releaseToolA!: () => void;
+    const toolAGate = new Promise<void>((r) => {
+      releaseToolA = r;
+    });
+
+    let branchStep = 0;
+    const harness = createMockHarness(
+      cwd,
+      (model, ctx) => {
+        branchStep += 1;
+        capturedBranchContexts.push(ctx);
+        if (branchStep === 1) {
+          const msg = makeAssistantMsg(
+            model,
+            [
+              { type: "toolCall", id: "b-tool-a", name: "tool_a", arguments: { query: "first" } },
+              { type: "toolCall", id: "b-tool-b", name: "tool_b", arguments: { query: "second" } },
+            ],
+            { stopReason: "toolUse" },
+          );
+          return makeFakeEventStream([{ type: "done", reason: "toolUse", message: msg }], msg);
+        }
+        const msg = makeAssistantMsg(
+          model,
+          [{ type: "text", text: "Pivoted to staff/admin per your steer." }],
+          { stopReason: "stop" },
+        );
+        return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+      },
+      { "graft-db": dbFile },
+    );
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Audit user permissions",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+
+    const forkArgs = {
+      current: {
+        id: "audit-perms",
+        skills: [],
+        messages: [1],
+        reason: "audit user permissions",
+        wake: false,
+      },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-fork-steer-1", name: "graft_fork", arguments: forkArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+
+    const forkPromise = harness.registeredTools.get("graft_fork")!.execute(
+      "tc-fork-steer-1",
+      forkArgs,
+      undefined,
+      (partial) => partialUpdates.push(messageText(partial)),
+      harness.makeToolCtx([
+        makeMockAgentTool("tool_a", async () => {
+          executedTools.push("tool_a");
+          resolveToolAStarted();
+          await toolAGate;
+          return "tool_a_result_ok";
+        }),
+        makeMockAgentTool("tool_b", async () => {
+          executedTools.push("tool_b");
+          return "tool_b_should_not_run";
+        }),
+      ]),
+    );
+
+    await toolAStarted;
+
+    // Emit interactive steer while tool_a is running
+    const steerRes = await harness.emit("input", {
+      type: "input",
+      text: "pivot to staff/admin",
+      source: "interactive",
+      streamingBehavior: "steer",
+    });
+    expect(steerRes).toEqual({ action: "handled" });
+    expect(harness.notifications).toContainEqual({
+      message: "Steered branch audit-perms",
+      type: "info",
+    });
+    expect(partialUpdates.some((u) => u.includes("↳ steer: pivot to staff/admin"))).toBe(true);
+
+    releaseToolA();
+    const forkRes = await forkPromise;
+    expect(forkRes.isError).toBe(false);
+    expect(forkRes.terminate).toBe(true);
+    expect(messageText(forkRes)).toContain("Pivoted to staff/admin per your steer.");
+
+    // tool_a completed, tool_b was skipped
+    expect(executedTools).toEqual(["tool_a"]);
+    expect(branchStep).toBe(2);
+
+    // Next LLM call inside the current branch saw tool_a ok, tool_b skipped, AND user steer message
+    const step2Msgs = capturedBranchContexts[1].messages;
+    const toolBResult = step2Msgs.find(
+      (m) => m.role === "toolResult" && m.toolCallId === "b-tool-b",
+    );
+    expect(toolBResult).toBeDefined();
+    expect(toolBResult && toolBResult.role === "toolResult" && toolBResult.isError).toBe(true);
+    expect(messageText(toolBResult)).toBe(SKIPPED_STEERED.text);
+    const lastBranchMsg = step2Msgs[step2Msgs.length - 1];
+    expect(lastBranchMsg.role).toBe("user");
+    expect(messageText(lastBranchMsg)).toBe("pivot to staff/admin");
+
+    // Verify main's SQLite workingView has BOTH steer & steered reply pointer-joined and validates cleanly
+    const ctxAfter = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const serializedMain = JSON.stringify(ctxAfter.messages);
+    expect(serializedMain).toContain("pivot to staff/admin");
+    expect(serializedMain).toContain("Pivoted to staff/admin per your steer.");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    const verifyStore = new Store(dbFile);
+    try {
+      const rootTl = verifyStore.session("pi-sess-test")!.root_timeline;
+      const view = verifyStore.workingView(rootTl);
+      expect(validate(view, rootTl)).toEqual([]);
+      const texts = view.filter((r) => r.kind === "text").map((r) => `${r.role}:${r.content}`);
+      expect(texts).toContain("user:pivot to staff/admin");
+      expect(texts).toContain("assistant:Pivoted to staff/admin per your steer.");
+    } finally {
+      verifyStore.close();
+    }
+  });
+
+  it("keeps a current branch in the loop when steered during its final plain reply or graft_merge call", async () => {
+    for (const mode of ["plain_reply", "graft_merge"] as const) {
+      const cwd = makeTempDir();
+      const dbFile = path.join(cwd, `steer-${mode}.db`);
+      const capturedBranchContexts: Context[] = [];
+
+      let resolveCall1Started!: () => void;
+      const call1Started = new Promise<void>((r) => {
+        resolveCall1Started = r;
+      });
+      let releaseCall1!: () => void;
+      const call1Gate = new Promise<void>((r) => {
+        releaseCall1 = r;
+      });
+
+      let branchStep = 0;
+      const harness = createMockHarness(
+        cwd,
+        (model, ctx) => {
+          branchStep += 1;
+          capturedBranchContexts.push(ctx);
+          if (branchStep === 1) {
+            const msg =
+              mode === "plain_reply"
+                ? makeAssistantMsg(model, [{ type: "text", text: "Initial reply before steer." }], {
+                    stopReason: "stop",
+                  })
+                : makeAssistantMsg(
+                    model,
+                    [
+                      {
+                        type: "toolCall",
+                        id: "b-merge-1",
+                        name: "graft_merge",
+                        arguments: { reason: "done" },
+                      },
+                    ],
+                    { stopReason: "toolUse" },
+                  );
+            return {
+              async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
+                yield { type: "start", partial: msg };
+                resolveCall1Started();
+                await call1Gate;
+                yield {
+                  type: "done",
+                  reason: mode === "plain_reply" ? "stop" : "toolUse",
+                  message: msg,
+                };
+              },
+              async result() {
+                return msg;
+              },
+            };
+          }
+          const msg = makeAssistantMsg(
+            model,
+            [{ type: "text", text: `Handled late steer in ${mode}.` }],
+            { stopReason: "stop" },
+          );
+          return makeFakeEventStream([{ type: "done", reason: "stop", message: msg }], msg);
+        },
+        { "graft-db": dbFile },
+      );
+
+      graftExtension(harness.pi);
+      await harness.emit("session_start", { type: "session_start", reason: "startup" });
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Check billing config",
+        systemPrompt: "You are Pi.",
+        systemPromptOptions: makePromptOptions(cwd),
+      });
+
+      const forkArgs = {
+        current: {
+          id: `late-${mode.replace("_", "-")}`,
+          skills: [],
+          messages: [1],
+          reason: "check billing",
+        },
+      };
+      await harness.emit("message_end", {
+        type: "message_end",
+        message: makeAssistantMsg(
+          harness.model,
+          [{ type: "toolCall", id: `tc-fork-${mode}`, name: "graft_fork", arguments: forkArgs }],
+          { stopReason: "toolUse" },
+        ),
+      });
+
+      const forkPromise = harness.registeredTools.get("graft_fork")!.execute(
+        `tc-fork-${mode}`,
+        forkArgs,
+        undefined,
+        undefined,
+        harness.makeToolCtx(),
+      );
+
+      await call1Started;
+      const steerRes = await harness.emit("input", {
+        type: "input",
+        text: "also verify EU VAT rules",
+        source: "interactive",
+        streamingBehavior: "steer",
+      });
+      expect(steerRes).toEqual({ action: "handled" });
+      releaseCall1();
+
+      const forkRes = await forkPromise;
+      expect(forkRes.isError).toBe(false);
+      expect(branchStep).toBe(2);
+      expect(messageText(forkRes)).toContain(`Handled late steer in ${mode}.`);
+
+      const step2Msgs = capturedBranchContexts[1].messages;
+      expect(step2Msgs[step2Msgs.length - 1].role).toBe("user");
+      expect(messageText(step2Msgs[step2Msgs.length - 1])).toBe("also verify EU VAT rules");
+      if (mode === "graft_merge") {
+        const mergeRes = step2Msgs.find(
+          (m) => m.role === "toolResult" && m.toolCallId === "b-merge-1",
+        );
+        expect(mergeRes).toBeDefined();
+        expect(messageText(mergeRes)).toBe(SKIPPED_STEERED.text);
+      }
+
+      await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+      const verifyStore = new Store(dbFile);
+      try {
+        const rootTl = verifyStore.session("pi-sess-test")!.root_timeline;
+        const view = verifyStore.workingView(rootTl);
+        expect(validate(view, rootTl)).toEqual([]);
+        const texts = view.filter((r) => r.kind === "text").map((r) => `${r.role}:${r.content}`);
+        expect(texts).toContain("user:also verify EU VAT rules");
+        expect(texts).toContain(`assistant:Handled late steer in ${mode}.`);
+      } finally {
+        verifyStore.close();
+      }
+    }
+  });
+
+  it("passes non-steer and main-level inputs through unchanged and syncs main user steers via message_end without duplicating initial prompt", async () => {
+    const cwd = makeTempDir();
+    const dbFile = path.join(cwd, "steer-passthrough.db");
+
+    let resolveBranchStarted!: () => void;
+    const branchStarted = new Promise<void>((r) => {
+      resolveBranchStarted = r;
+    });
+    let releaseBranch!: () => void;
+    const branchGate = new Promise<void>((r) => {
+      releaseBranch = r;
+    });
+
+    const harness = createMockHarness(
+      cwd,
+      (model) => {
+        const msg = makeAssistantMsg(model, [{ type: "text", text: "Branch done." }]);
+        return {
+          async *[Symbol.asyncIterator](): AsyncGenerator<AssistantMessageEvent> {
+            yield { type: "start", partial: msg };
+            resolveBranchStarted();
+            await branchGate;
+            yield { type: "done", reason: "stop", message: msg };
+          },
+          async result() {
+            return msg;
+          },
+        };
+      },
+      { "graft-db": dbFile },
+    );
+
+    graftExtension(harness.pi);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // No active current branch: idle, followUp, and main-level steer ALL pass through
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "normal prompt",
+        source: "interactive",
+      }),
+    ).toEqual({ action: "continue" });
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "queued follow-up",
+        source: "interactive",
+        streamingBehavior: "followUp",
+      }),
+    ).toEqual({ action: "continue" });
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "steer main during bash",
+        source: "interactive",
+        streamingBehavior: "steer",
+      }),
+    ).toEqual({ action: "continue" });
+
+    // Main turn starts via before_agent_start, then emits user message_end (must NOT duplicate!)
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Run tests on main",
+      systemPrompt: "You are Pi.",
+      systemPromptOptions: makePromptOptions(cwd),
+    });
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: "Run tests on main" }],
+        timestamp: 1,
+      },
+    });
+    // Main runs bash tool, then receives a main-level steering user message via message_end
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-bash-1", name: "bash", arguments: { command: "npm test" } }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc-bash-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        timestamp: 2,
+      },
+    });
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: {
+        role: "user",
+        content: "Focus only on failing unit tests",
+        timestamp: 3,
+      },
+    });
+
+    const ctxAfterMainSteer = (await harness.emit("context", {
+      type: "context",
+      messages: [],
+    })) as ContextEventResult;
+    const userTexts = (ctxAfterMainSteer.messages ?? [])
+      .filter((m: any) => m.role === "user")
+      .map((m: any) => messageText(m));
+    expect(userTexts.filter((t) => t.includes("Run tests on main"))).toHaveLength(1);
+    expect(userTexts.filter((t) => t.includes("Focus only on failing unit tests"))).toHaveLength(1);
+
+    // While a current branch IS active, followUp, extension-sourced steer, and blank steer still pass through!
+    const forkArgs = {
+      current: { id: "cur-pass", skills: [], messages: [1], reason: "work" },
+    };
+    await harness.emit("message_end", {
+      type: "message_end",
+      message: makeAssistantMsg(
+        harness.model,
+        [{ type: "toolCall", id: "tc-fork-pass", name: "graft_fork", arguments: forkArgs }],
+        { stopReason: "toolUse" },
+      ),
+    });
+    const forkPromise = harness.registeredTools.get("graft_fork")!.execute(
+      "tc-fork-pass",
+      forkArgs,
+      undefined,
+      undefined,
+      harness.makeToolCtx(),
+    );
+    await branchStarted;
+
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "after branch finishes",
+        source: "interactive",
+        streamingBehavior: "followUp",
+      }),
+    ).toEqual({ action: "continue" });
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "extension automated steer",
+        source: "extension",
+        streamingBehavior: "steer",
+      }),
+    ).toEqual({ action: "continue" });
+    expect(
+      await harness.emit("input", {
+        type: "input",
+        text: "   ",
+        source: "interactive",
+        streamingBehavior: "steer",
+      }),
+    ).toEqual({ action: "continue" });
+
+    releaseBranch();
+    await forkPromise;
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    const verifyStore = new Store(dbFile);
+    try {
+      const rootTl = verifyStore.session("pi-sess-test")!.root_timeline;
+      const view = verifyStore.workingView(rootTl);
+      expect(validate(view, rootTl)).toEqual([]);
+      const rootUserTexts = view
+        .filter((r) => r.role === "user" && r.kind === "text")
+        .map((r) => r.content);
+      expect(rootUserTexts).toEqual(["Run tests on main", "Focus only on failing unit tests"]);
+    } finally {
+      verifyStore.close();
+    }
   });
 
   it("parses --graft-min-branch-skills values cleanly", () => {

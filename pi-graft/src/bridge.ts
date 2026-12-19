@@ -181,6 +181,7 @@ export class PiGraftBridge {
   private _started = false;
   private _closing = false;
   private _forkInProgress = false;
+  private _activeCurrentTimeline: string | null = null;
 
   private readonly _recordedToolUseIds = new Set<string>();
   private readonly _recordedToolResultIds = new Set<string>();
@@ -206,6 +207,39 @@ export class PiGraftBridge {
 
   get liveBranches(): ReadonlyMap<string, LiveBranchEntry> {
     return this._liveBranches;
+  }
+
+  activeCurrentTimeline(): string | null {
+    let tl = this._activeCurrentTimeline;
+    if (!tl) {
+      return null;
+    }
+    const seen = new Set<string>();
+    while (tl && !seen.has(tl)) {
+      seen.add(tl);
+      const sm: Timeline | undefined = this.host.machines.timelines[tl];
+      const nestedFocus: string | null | undefined = sm?.grafts?.focus;
+      if (nestedFocus && this.host.machines.timelines[nestedFocus]) {
+        tl = nestedFocus;
+      } else {
+        break;
+      }
+    }
+    return tl;
+  }
+
+  hasActiveCurrentBranch(): boolean {
+    return this.activeCurrentTimeline() !== null;
+  }
+
+  steerCurrentBranch(text: string): { timeline: string; branchName: string } | null {
+    const tl = this.activeCurrentTimeline();
+    const trimmed = text.trim();
+    if (!tl || !trimmed) {
+      return null;
+    }
+    this.host.enqueueSteer(tl, trimmed);
+    return { timeline: tl, branchName: this.host.shown(tl) };
   }
 
   async start(): Promise<void> {
@@ -261,6 +295,7 @@ export class PiGraftBridge {
 
   async close(): Promise<void> {
     this._closing = true;
+    this._activeCurrentTimeline = null;
 
     // Cancel active current branches first.
     for (const cancel of this._activeFocusCancel.values()) {
@@ -605,22 +640,29 @@ export class PiGraftBridge {
         signal.addEventListener("abort", cancelFocus, { once: true });
       }
 
-      onUpdate?.(`Running branch ${focusName}…`);
-      await hsmRuntime.started(null, sm, TIMELINE, hsm.Config({ ID: focusChild }));
-      if (signal?.aborted) {
-        cancelFocus();
-      }
+      let join: QueuedJoin;
+      this._activeCurrentTimeline = focusChild;
+      try {
+        onUpdate?.(`Running branch ${focusName}…`);
+        await hsmRuntime.started(null, sm, TIMELINE, hsm.Config({ ID: focusChild }));
+        if (signal?.aborted) {
+          cancelFocus();
+        }
 
-      const join = await focusDeferred.promise;
-
-      if (signal) {
-        signal.removeEventListener("abort", cancelFocus);
-      }
-      this._activeFocusCancel.delete(focusChild);
-      this._focusWaiters.delete(focusChild);
-      this._liveBranches.delete(focusChild);
-      if (this._bridgeRoot) {
-        delete this._bridgeRoot.grafts.live[focusChild];
+        join = await focusDeferred.promise;
+      } finally {
+        if (this._activeCurrentTimeline === focusChild) {
+          this._activeCurrentTimeline = null;
+        }
+        if (signal) {
+          signal.removeEventListener("abort", cancelFocus);
+        }
+        this._activeFocusCancel.delete(focusChild);
+        this._focusWaiters.delete(focusChild);
+        this._liveBranches.delete(focusChild);
+        if (this._bridgeRoot) {
+          delete this._bridgeRoot.grafts.live[focusChild];
+        }
       }
 
       const stillRunning = this._runningDetachedIds();

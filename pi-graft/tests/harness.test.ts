@@ -4,8 +4,8 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import * as a2a from "../src/a2a.js";
 import { GraftAgent, userMessage } from "../src/agent.js";
-import { Store, type ContentBlock, type NeutralMessage, type Skill } from "../src/db.js";
-import { NOT_RUN_BESIDE_BRANCH } from "../src/harness.js";
+import { Store, validate, type ContentBlock, type NeutralMessage, type Skill } from "../src/db.js";
+import { NOT_RUN_BESIDE_BRANCH, SKIPPED_STEERED, type BranchLifecycleEvent } from "../src/harness.js";
 import { FakeProvider } from "../src/providers.js";
 import { GraftTool, type ToolDefinition } from "../src/tools.js";
 
@@ -751,6 +751,139 @@ describe("GraftAgent end-to-end harness", () => {
       expect(branchToolNames).not.toBeNull();
       expect(branchToolNames!.has("graft_search")).toBe(true);
       expect(branchToolNames!.has("read_note")).toBe(true);
+    } finally {
+      await agent.close();
+      store.close();
+    }
+  });
+
+  it("supports per-timeline steering via Host.enqueueSteer, skips remaining tools, emits branch_steered, and cleans up steers on exit", async () => {
+    const store = new Store(":memory:");
+    const events: BranchLifecycleEvent[] = [];
+    const ranTools: string[] = [];
+
+    let resolveTool1Started!: () => void;
+    const tool1Started = new Promise<void>((r) => {
+      resolveTool1Started = r;
+    });
+    let releaseTool1!: () => void;
+    const tool1Gate = new Promise<void>((r) => {
+      releaseTool1 = r;
+    });
+
+    let activeBranchTl = "";
+    const tools = [
+      new GraftTool({
+        name: "step_one",
+        description: "First gated tool",
+        inputSchema: { type: "object", properties: {} },
+        fn: async (_args, call) => {
+          activeBranchTl = call.branch;
+          ranTools.push("step_one");
+          resolveTool1Started();
+          await tool1Gate;
+          return "step_one_ok";
+        },
+      }),
+      new GraftTool({
+        name: "step_two",
+        description: "Second tool that should be skipped on steer",
+        inputSchema: { type: "object", properties: {} },
+        fn: () => {
+          ranTools.push("step_two");
+          return "step_two_ran";
+        },
+      }),
+    ];
+    const skills: Skill[] = [
+      {
+        name: "ops",
+        description: "Run step_one and step_two",
+        instructions: "Call step_one and step_two.",
+        tools: ["step_one", "step_two"],
+      },
+    ];
+
+    let branchStep = 0;
+    let sawSkippedSteered = false;
+    let sawSteerText = false;
+    const provider = new FakeProvider((_sys, msgs, offered): ContentBlock[] => {
+      const names = toolNames(offered);
+      if (names.has("graft_fork")) {
+        return [
+          {
+            type: "tool_use",
+            id: "f-steer",
+            name: "graft_fork",
+            input: {
+              current: {
+                id: "ops-cur",
+                skills: ["ops"],
+                messages: [firstUserRowId(msgs)],
+                reason: "run ops",
+                wake: false,
+              },
+            },
+          },
+        ];
+      }
+      branchStep += 1;
+      if (branchStep === 1) {
+        return [
+          { type: "tool_use", id: "u-s1", name: "step_one", input: {} },
+          { type: "tool_use", id: "u-s2", name: "step_two", input: {} },
+        ];
+      }
+      const last = msgs[msgs.length - 1];
+      for (const b of last.content) {
+        if (b.type === "tool_result" && b.tool_use_id === "u-s2" && b.content === SKIPPED_STEERED.text && b.is_error) {
+          sawSkippedSteered = true;
+        }
+        if (b.type === "text" && b.text === "skip step_two and summarize") {
+          sawSteerText = true;
+        }
+      }
+      return [{ type: "text", text: "Skipped step_two as steered." }];
+    });
+
+    const agent = new GraftAgent(store, provider, {
+      tools,
+      config: {
+        skills,
+        onBranchEvent: (ev) => events.push(ev),
+      },
+    });
+    await agent.start();
+    try {
+      const sendPromise = agent.send(userMessage("run ops"));
+      await tool1Started;
+
+      agent.host.enqueueSteer(activeBranchTl, "skip step_two and summarize");
+      expect(agent.host.hasPendingSteers(activeBranchTl)).toBe(true);
+      releaseTool1();
+
+      const resp = await sendPromise;
+      expect(resp.task.status.state).toBe(a2a.COMPLETED);
+      expect(ranTools).toEqual(["step_one"]);
+      expect(sawSkippedSteered).toBe(true);
+      expect(sawSteerText).toBe(true);
+      expect(agent.host.hasPendingSteers(activeBranchTl)).toBe(false);
+      expect(
+        events.some(
+          (e) =>
+            e.type === "branch_steered" &&
+            e.timeline === activeBranchTl &&
+            e.branchName === "ops-cur" &&
+            e.text === "skip step_two and summarize",
+        ),
+      ).toBe(true);
+      expect(validate(store.workingView(agent.rootTimeline), agent.rootTimeline)).toEqual([]);
+      const rootTexts = store
+        .workingView(agent.rootTimeline)
+        .filter((r) => r.kind === "text")
+        .map((r) => `${r.role}:${r.content}`);
+      expect(rootTexts).toContain("user:skip step_two and summarize");
+      expect(rootTexts).toContain("assistant:Skipped step_two as steered.");
     } finally {
       await agent.close();
       store.close();

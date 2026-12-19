@@ -86,6 +86,7 @@ export {
   NOT_RUN_JOINING,
   NotRun,
   Ran,
+  SKIPPED_STEERED,
   allowedForkSkills,
   branchEntries,
   cancelIds,

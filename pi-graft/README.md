@@ -35,7 +35,7 @@ pi -e ./pi-graft
 ## Architecture (Native Pi Lifecycle & Composability)
 
 1. **Native Pi Lifecycle & Extension Composability:**
-   - Registers `graft_fork`, `graft_stop`, and `graft_search` as real Pi tools (`pi.registerTool`) without intercepting `pi.on("input")` — so slash commands, prompt templates, `/skill:...`, native Escape cancellation, and other extensions (`@kky42/pi-goal`, `pi-web-access`, MCP servers) compose cleanly (with zero collision against third-party tools named `search`, `fork`, `stop`, or `merge`).
+   - Registers `graft_fork`, `graft_stop`, and `graft_search` as real Pi tools (`pi.registerTool`), intercepting `pi.on("input")` **only** for steering (`Enter` while busy) when a `current` branch is actively running — so idle prompts, `followUp`, slash commands, prompt templates, `/skill:...`, native Escape cancellation, `main`-level steering, and other extensions (`@kky42/pi-goal`, `pi-web-access`, MCP servers) compose cleanly (with zero collision against third-party tools named `search`, `fork`, `stop`, or `merge`).
    - Injects Graft's minimal `main` coordination instructions + progressive skill catalog into `before_agent_start`'s `systemPromptOptions.sections.graft` without modifying Pi's base system prompt (`AGENTS.md`/`CLAUDE.md`, custom `SYSTEM.md`, tool guidelines, `<available_skills>`, or other extensions' sections).
    - Keeps `main`'s append-only SQLite + FTS5 timeline in sync via `before_agent_start` and `message_end`, and projects Graft's deterministic pointer-joined working view via `pi.on("context")` (while preserving trailing custom messages injected by other extensions such as `pi-goal` reminders).
 2. **Live Workspace Tools, Third-Party/MCP Tools & Real Pi Skills:**
@@ -45,7 +45,7 @@ pi -e ./pi-graft
 4. **Native `graft_fork` Tool Card & Background Detached Branches:**
    - Live `current`-branch progress (step count, streamed thinking excerpt, active/recent tools, and streamed reply) streams directly into Pi's native `graft_fork` tool card via `onUpdate` — no duplicate live widget below it.
    - Status bar (`graft: idle` / `graft: branch:<id>` / `graft: N detached`) shows active work, and the `graft-branches` widget renders exclusively for concurrent `detached` background branches.
-   - Pi's native Escape (`AbortSignal`) cancels the active `current` branch cleanly and aborts in-flight streams and tools.
+   - Pi's native Escape (`AbortSignal`) cancels the active `current` branch cleanly and aborts in-flight streams and tools, and steering (`Enter` while busy) steers the active `current` branch directly (skipping remaining queued tools in the batch, showing live steer feedback in the tool card, and merging both the steer and steered reply back into `main`).
    - Detached branches run concurrently on `@stateforward/hsm.ts` `BACKGROUND` state machines and wake `main` via hidden `graft-merge` follow-up messages (`triggerTurn: true, deliverAs: "followUp"`) when they merge.
 5. **Shared SQLite Store:** Persists sessions, append-only turns, context pointers, audit transactions, A2A event logs, and FTS5 search index in `<cwd>/.graft/sessions.db` (100% schema-compatible with Python `graft`).
 

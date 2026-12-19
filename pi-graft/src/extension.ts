@@ -33,6 +33,7 @@ import {
   type ExtensionCommandContext,
   type ExtensionContext,
   type ExtensionToolContext,
+  type InputEventResult,
   type Theme,
   type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
@@ -266,6 +267,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     status: "running" | "ok" | "err";
     durationMs?: number;
   }> = [];
+  let liveSteers: string[] = [];
   const activeBranches = new Map<string, ActiveBranchInfo>();
 
   // Message sync & sibling-tool tracking
@@ -385,9 +387,10 @@ export default function graftExtension(pi: ExtensionAPI): void {
   function buildLiveLines(): string[] {
     const stepPart = liveStep > 0 ? ` · step ${liveStep}` : "";
     const header = `[graft:${liveLabel}${stepPart}] (Esc to cancel)`;
+    const steerLines = liveSteers.map((s) => `  ↳ steer: ${s}`);
     if (liveText.trim()) {
       const tail = liveText.split("\n").slice(-16);
-      return [header, ...tail];
+      return [header, ...tail, ...steerLines];
     }
     const lines: string[] = [header];
     const thinkingLines = formatThinkingExcerpt(liveThinking);
@@ -405,6 +408,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
         lines.push(`  ${mark} ${t.summary}${dur}`);
       }
     }
+    lines.push(...steerLines);
     return lines;
   }
 
@@ -415,11 +419,26 @@ export default function graftExtension(pi: ExtensionAPI): void {
     activeForkUpdate?.(buildLiveLines().join("\n"));
   }
 
+  function recordLiveSteer(rawText: string): void {
+    const clipped = rawText.replace(/\s+/g, " ").trim().slice(0, 100);
+    if (!clipped) {
+      return;
+    }
+    if (liveSteers[liveSteers.length - 1] !== clipped) {
+      liveSteers.push(clipped);
+      if (liveSteers.length > 3) {
+        liveSteers = liveSteers.slice(-3);
+      }
+    }
+    pushLiveUpdate();
+  }
+
   function resetLiveState(): void {
     liveText = "";
     liveThinking = "";
     liveStep = 0;
     recentTools = [];
+    liveSteers = [];
   }
 
   function postInfo(markdown: string): void {
@@ -503,6 +522,8 @@ export default function graftExtension(pi: ExtensionAPI): void {
       liveText = "";
       liveThinking = "";
       pushLiveUpdate();
+    } else if (ev.type === "branch_steered" && ev.kind !== "background" && currentBranchBusy && ev.text) {
+      recordLiveSteer(ev.text);
     } else if (ev.type === "tool_activity" && ev.timeline && ev.phase && ev.summary) {
       const branchInfo = activeBranches.get(ev.timeline);
       const isDetached = ev.kind === "background" || branchInfo?.mode === "detached";
@@ -640,6 +661,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
         liveThinking = "";
         liveStep = 0;
         recentTools = [];
+        liveSteers = [];
         activeForkUpdate = onUpdate
           ? (progressText: string) => {
               onUpdate({
@@ -914,6 +936,30 @@ export default function graftExtension(pi: ExtensionAPI): void {
     updateStatus(ctx);
   });
 
+  // Strictly intercept steering input ONLY when a `current` branch is actively running so it
+  // redirects that branch directly instead of queuing a duplicate steer on `main`. Idle prompts,
+  // `followUp`, slash commands, extension inputs, and `main`-level steering pass straight through.
+  pi.on("input", (event, ctx): InputEventResult => {
+    currentCtx = ctx;
+    if (!enabled || event.source === "extension" || event.streamingBehavior !== "steer") {
+      return { action: "continue" };
+    }
+    if (!bridge?.hasActiveCurrentBranch()) {
+      return { action: "continue" };
+    }
+    const text = event.text.trim();
+    if (!text) {
+      return { action: "continue" };
+    }
+    const target = bridge.steerCurrentBranch(text);
+    if (!target) {
+      return { action: "continue" };
+    }
+    recordLiveSteer(text);
+    ctx.ui.notify(`Steered branch ${target.branchName}`, "info");
+    return { action: "handled" };
+  });
+
   pi.on("before_agent_start", (event, ctx) => {
     currentCtx = ctx;
     if (!enabled || !bridge || !provider) {
@@ -1109,6 +1155,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     if (bridge) {
       bridge.ensureViewClosed(false);
     }
+    lastRecordedUserPrompt = null;
     currentBranchBusy = false;
     activeForkUpdate = null;
     resetLiveState();
@@ -1121,6 +1168,7 @@ export default function graftExtension(pi: ExtensionAPI): void {
     if (bridge) {
       bridge.ensureViewClosed(!event.aborted);
     }
+    lastRecordedUserPrompt = null;
     currentBranchBusy = false;
     activeForkUpdate = null;
     resetLiveState();

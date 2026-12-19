@@ -74,6 +74,7 @@ export function getMeter(): Meter {
 export interface GraftMetrics {
   readonly forkCount: Counter;
   readonly joinCount: Counter;
+  readonly steerCount: Counter;
   readonly toolCalls: Counter;
   readonly toolDurationMs: Histogram;
   readonly compactionCount: Counter;
@@ -94,6 +95,9 @@ export function getMetrics(): GraftMetrics {
     }),
     joinCount: meter.createCounter("graft.join.count", {
       description: "Number of graft join operations by timeline kind, join reason, and outcome",
+    }),
+    steerCount: meter.createCounter("graft.steer.count", {
+      description: "Number of user steering messages delivered to active timelines by timeline kind",
     }),
     toolCalls: meter.createCounter("graft.tool.calls", {
       description: "Number of tool invocations by tool kind and outcome",

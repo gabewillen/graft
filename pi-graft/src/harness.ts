@@ -158,6 +158,7 @@ export class Ran {
 export const NOT_RUN_INTERRUPTED = new NotRun("not executed: the turn was interrupted");
 export const NOT_RUN_JOINING = new NotRun("not executed: this branch is merging");
 export const NOT_RUN_BESIDE_BRANCH = new NotRun(`not executed: call ${GRAFT_TOOL_FORK} on its own`);
+export const SKIPPED_STEERED = new NotRun("skipped: steered by user");
 /** How much of a branch's error its merge result quotes. */
 export const FAILURE_CHARS = 600;
 export const LONE_DETACHED =
@@ -173,6 +174,7 @@ const NOT_RUN_SENTINELS: ReadonlySet<string> = new Set([
   NOT_RUN_INTERRUPTED.text,
   NOT_RUN_JOINING.text,
   NOT_RUN_BESIDE_BRANCH.text,
+  SKIPPED_STEERED.text,
 ]);
 
 const RAN_SENTINELS: ReadonlySet<string> = new Set([
@@ -702,7 +704,13 @@ export interface ThinkingDeltaEvent {
 }
 
 export interface BranchLifecycleEvent {
-  type: "fork_committed" | "branch_joined" | "model_call_start" | "model_call_end" | "tool_activity";
+  type:
+    | "fork_committed"
+    | "branch_joined"
+    | "model_call_start"
+    | "model_call_end"
+    | "tool_activity"
+    | "branch_steered";
   source?: string;
   timeline?: string;
   branchName?: string | null;
@@ -716,6 +724,7 @@ export interface BranchLifecycleEvent {
   phase?: "start" | "end";
   isError?: boolean;
   durationMs?: number;
+  text?: string;
 }
 
 export interface SeederCandidate {
@@ -805,6 +814,7 @@ export class Host implements MachineHost {
   readonly joinFallbacks: Array<Record<string, unknown>> = [];
   private readonly _afterCompaction = new Map<string, Record<string, unknown>>();
   private readonly _ranToolIds = new Set<string>();
+  private readonly _steers = new Map<string, string[]>();
   /** The step limit a fork gave each detached branch (its entry's `steps`); a branch absent here has `maxSteps`. */
   private readonly stepLimits = new Map<string, number>();
   /** Why a branch's run failed (its error, or a spent step budget), kept until its merge result reports it. */
@@ -893,6 +903,63 @@ export class Host implements MachineHost {
 
   emitBranchEvent(ev: BranchLifecycleEvent): void {
     this._onBranchEvent?.(ev);
+  }
+
+  enqueueSteer(tl: string, text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return;
+    }
+    const queue = this._steers.get(tl);
+    if (queue) {
+      queue.push(trimmed);
+    } else {
+      this._steers.set(tl, [trimmed]);
+    }
+  }
+
+  hasPendingSteers(tl: string): boolean {
+    const queue = this._steers.get(tl);
+    return queue !== undefined && queue.length > 0;
+  }
+
+  drainSteers(tl: string): string[] {
+    const queue = this._steers.get(tl);
+    if (!queue || queue.length === 0) {
+      return [];
+    }
+    this._steers.delete(tl);
+    return queue;
+  }
+
+  clearSteers(tl: string): void {
+    this._steers.delete(tl);
+  }
+
+  private _flushSteers(tl: string, kind: TimelineRole): boolean {
+    const queued = this.drainSteers(tl);
+    let flushed = false;
+    for (const raw of queued) {
+      const text = raw.trim();
+      if (!text) {
+        continue;
+      }
+      const rid = this.store.addTurn(tl, "user", "text", text);
+      this.trace(`[${tl}] steer (row ${rid}): ${text}`);
+      getMetrics().steerCount.add(
+        1,
+        sanitizeAttributes({ "graft.timeline_kind": toTimelineKind(kind) }),
+      );
+      this._onBranchEvent?.({
+        type: "branch_steered",
+        timeline: tl,
+        branchName: this.shown(tl),
+        kind,
+        text,
+      });
+      flushed = true;
+    }
+    return flushed;
   }
 
   storeBlocks(tl: string, blocks: readonly ContentBlock[]): void {
@@ -2001,165 +2068,222 @@ export class Host implements MachineHost {
     signal: AbortSignal,
   ): Promise<RunOutcome> {
     const background = kind === "background";
-    await this.mayContinue(tl);
-    await this.maybeCompact(tl, signal);
-
-    const given = this.stepLimits.get(tl);
-    const limit = given ?? this.maxSteps;
-    for (let step = 0; step < limit; step++) {
+    try {
       await this.mayContinue(tl);
-      const rows = this.store.workingView(tl);
-      const violations = validate(rows, tl);
-      if (violations.length > 0) {
-        throw new Error(`${tl} view invalid before model call: ${violations.join("; ")}`);
-      }
-      const tools = this._toolsFor(tl);
-      const tagIds = tools.some((t) => t.name === GRAFT_TOOL_FORK);
-      const [blocks, last] = await this.complete(
-        this.role(tl),
-        this.system(tl),
-        render(rows, tagIds),
-        tools,
-        { signal, timeline: tl, kind, step: step + 1 },
-      );
-      await this.mayContinue(tl);
+      await this.maybeCompact(tl, signal);
 
-      const pending = this._afterCompaction.get(tl);
-      if (pending !== undefined) {
-        this._afterCompaction.delete(tl);
-        if (last) {
-          pending.first_call_after = {
-            input: last.input,
-            cached: last.cached,
-            cache_write: last.cacheWrite,
-            uncached: last.uncached,
-          };
+      const given = this.stepLimits.get(tl);
+      const limit = given ?? this.maxSteps;
+      for (let step = 0; step < limit; step++) {
+        await this.mayContinue(tl);
+        this._flushSteers(tl, kind);
+        const rows = this.store.workingView(tl);
+        const violations = validate(rows, tl);
+        if (violations.length > 0) {
+          throw new Error(`${tl} view invalid before model call: ${violations.join("; ")}`);
         }
-      }
+        const tools = this._toolsFor(tl);
+        const tagIds = tools.some((t) => t.name === GRAFT_TOOL_FORK);
+        const [blocks, last] = await this.complete(
+          this.role(tl),
+          this.system(tl),
+          render(rows, tagIds),
+          tools,
+          { signal, timeline: tl, kind, step: step + 1 },
+        );
+        await this.mayContinue(tl);
 
-      if (!blocks.some((b) => b.type === "text" || b.type === "tool_use")) {
-        this.trace(`[${tl}] (empty response)`);
-        return makeRunOutcome("empty");
-      }
+        const pending = this._afterCompaction.get(tl);
+        if (pending !== undefined) {
+          this._afterCompaction.delete(tl);
+          if (last) {
+            pending.first_call_after = {
+              input: last.input,
+              cached: last.cached,
+              cache_write: last.cacheWrite,
+              uncached: last.uncached,
+            };
+          }
+        }
 
-      this._storeBlocks(tl, blocks);
-      for (const b of blocks) {
-        if (b.type === "text") {
-          this.say(tl, b.text, background, tasks);
+        if (!blocks.some((b) => b.type === "text" || b.type === "tool_use")) {
+          if (this._flushSteers(tl, kind)) {
+            continue;
+          }
+          this.trace(`[${tl}] (empty response)`);
+          return makeRunOutcome("empty");
+        }
+
+        this._storeBlocks(tl, blocks);
+        for (const b of blocks) {
+          if (b.type === "text") {
+            this.say(tl, b.text, background, tasks);
+            await this.mayContinue(tl);
+          }
+        }
+
+        const uses: ToolUseLike[] = blocks
+          .filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use")
+          .map((b) => ({ id: b.id, name: b.name, input: b.input }));
+        if (uses.length === 0) {
+          if (this._flushSteers(tl, kind)) {
+            continue;
+          }
+          return makeRunOutcome("replied");
+        }
+
+        const allowed = new Set(tools.map((t) => t.name));
+        const joinUse = uses.find((u) => u.name === GRAFT_TOOL_MERGE && allowed.has(GRAFT_TOOL_MERGE));
+        const branchUse = uses.find((u) => u.name === GRAFT_TOOL_FORK && allowed.has(GRAFT_TOOL_FORK));
+
+        if (joinUse) {
+          if (this.hasPendingSteers(tl)) {
+            const skipped: ToolResultRecord[] = uses.map((u) => ({
+              use: u,
+              content: SKIPPED_STEERED,
+              isError: true,
+            }));
+            this._storeResults(tl, skipped);
+            this._flushSteers(tl, kind);
+            continue;
+          }
+          const results: ToolResultRecord[] = uses
+            .filter((u) => u !== joinUse)
+            .map((u) => ({ use: u, content: NOT_RUN_JOINING, isError: true }));
+          const bad = mergeInputProblem(joinUse.input);
+          results.push({ use: joinUse, content: bad ?? MERGED, isError: bad !== null });
+          this._storeResults(tl, results);
+          return makeRunOutcome("join", "done");
+        }
+
+        if (branchUse) {
+          if (this.hasPendingSteers(tl)) {
+            const skipped: ToolResultRecord[] = uses.map((u) => ({
+              use: u,
+              content: SKIPPED_STEERED,
+              isError: true,
+            }));
+            this._storeResults(tl, skipped);
+            this._flushSteers(tl, kind);
+            continue;
+          }
+          if (this.provider.retag) {
+            this.provider.retag(last, `${this.role(tl)}:branch_tx`);
+          }
+          const cancels = uses.filter((u) => u !== branchUse && u.name === GRAFT_TOOL_STOP);
+          const others: ToolResultRecord[] = uses
+            .filter((u) => u !== branchUse && u.name !== GRAFT_TOOL_STOP)
+            .map((u) => ({ use: u, content: NOT_RUN_BESIDE_BRANCH, isError: true }));
+          this._storeResults(tl, others);
+          const cancel = cancels.length > 0 ? this._cancelRequest(tl, cancels) : null;
+          await this.branchCall(tl, branchUse, true, cancel);
+          if (cancel !== null) {
+            await this._cancelAnswered(tl, cancels, cancel.reply);
+          }
+          this._flushSteers(tl, kind);
+          continue;
+        }
+
+        const cancels: ToolUseLike[] = [];
+        let steeredMidBatch = false;
+        for (let i = 0; i < uses.length; i++) {
+          const u = uses[i];
           await this.mayContinue(tl);
+          if (this.hasPendingSteers(tl)) {
+            const skipped: ToolResultRecord[] = [
+              ...cancels.map((c) => ({ use: c, content: SKIPPED_STEERED, isError: true })),
+              ...uses.slice(i).map((rem) => ({ use: rem, content: SKIPPED_STEERED, isError: true })),
+            ];
+            cancels.length = 0;
+            this._storeResults(tl, skipped);
+            this._flushSteers(tl, kind);
+            steeredMidBatch = true;
+            break;
+          }
+          const toolName = u.name ?? "";
+          if (toolName === GRAFT_TOOL_STOP) {
+            cancels.push(u);
+          } else if (!allowed.has(toolName)) {
+            const absent = new NotRun(`tool '${toolName}' is not available to you`);
+            this._storeResults(tl, [{ use: u, content: absent, isError: true }]);
+          } else if (toolName === GRAFT_TOOL_SEARCH) {
+            const started = Date.now();
+            const query =
+              u.input && typeof u.input === "object" && !Array.isArray(u.input)
+                ? String((u.input as Record<string, unknown>).query ?? "").trim().slice(0, 60)
+                : "";
+            const summary = query ? `${GRAFT_TOOL_SEARCH} "${query}"` : GRAFT_TOOL_SEARCH;
+            const branchName = this.store.nameOf(tl);
+            this._onBranchEvent?.({
+              type: "tool_activity",
+              timeline: tl,
+              branchName,
+              kind,
+              tool: GRAFT_TOOL_SEARCH,
+              summary,
+              phase: "start",
+            });
+            const [content, err] = this.search(tl, u.input);
+            const durationMs = Date.now() - started;
+            this._onBranchEvent?.({
+              type: "tool_activity",
+              timeline: tl,
+              branchName,
+              kind,
+              tool: GRAFT_TOOL_SEARCH,
+              summary,
+              phase: "end",
+              isError: err,
+              durationMs,
+            });
+            this.trace(
+              `[${tl}] ${GRAFT_TOOL_SEARCH}(${JSON.stringify(u.input)}) -> ${err ? "error" : `${content.length} chars`}`,
+            );
+            await this._storeRan(tl, { use: u, content: new Ran(content), isError: err });
+          } else {
+            await this.machines.ask<void>(
+              tl,
+              "tool_request",
+              (reply) =>
+                new ToolCall({
+                  use: u,
+                  reply,
+                  interrupted: CANCELLED_WHILE_RUNNING.text,
+                  cancelled: CANCELLED_BY_THE_TOOL.text,
+                  failed: FAILED_AFTER_INVOKED.text,
+                }),
+            );
+          }
         }
-      }
-
-      const uses: ToolUseLike[] = blocks
-        .filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use")
-        .map((b) => ({ id: b.id, name: b.name, input: b.input }));
-      if (uses.length === 0) {
-        return makeRunOutcome("replied");
-      }
-
-      const allowed = new Set(tools.map((t) => t.name));
-      const joinUse = uses.find((u) => u.name === GRAFT_TOOL_MERGE && allowed.has(GRAFT_TOOL_MERGE));
-      const branchUse = uses.find((u) => u.name === GRAFT_TOOL_FORK && allowed.has(GRAFT_TOOL_FORK));
-
-      if (joinUse) {
-        const results: ToolResultRecord[] = uses
-          .filter((u) => u !== joinUse)
-          .map((u) => ({ use: u, content: NOT_RUN_JOINING, isError: true }));
-        const bad = mergeInputProblem(joinUse.input);
-        results.push({ use: joinUse, content: bad ?? MERGED, isError: bad !== null });
-        this._storeResults(tl, results);
-        return makeRunOutcome("join", "done");
-      }
-
-      if (branchUse) {
-        if (this.provider.retag) {
-          this.provider.retag(last, `${this.role(tl)}:branch_tx`);
+        if (steeredMidBatch) {
+          continue;
         }
-        const cancels = uses.filter((u) => u !== branchUse && u.name === GRAFT_TOOL_STOP);
-        const others: ToolResultRecord[] = uses
-          .filter((u) => u !== branchUse && u.name !== GRAFT_TOOL_STOP)
-          .map((u) => ({ use: u, content: NOT_RUN_BESIDE_BRANCH, isError: true }));
-        this._storeResults(tl, others);
-        const cancel = cancels.length > 0 ? this._cancelRequest(tl, cancels) : null;
-        await this.branchCall(tl, branchUse, true, cancel);
-        if (cancel !== null) {
-          await this._cancelAnswered(tl, cancels, cancel.reply);
+        if (cancels.length > 0) {
+          await this.mayContinue(tl);
+          if (this.hasPendingSteers(tl)) {
+            this._storeResults(
+              tl,
+              cancels.map((c) => ({ use: c, content: SKIPPED_STEERED, isError: true })),
+            );
+            this._flushSteers(tl, kind);
+            continue;
+          }
+          await this._cancels(tl, cancels);
         }
-        continue;
+        this._flushSteers(tl, kind);
       }
 
-      const cancels: ToolUseLike[] = [];
-      for (const u of uses) {
-        await this.mayContinue(tl);
-        const toolName = u.name ?? "";
-        if (toolName === GRAFT_TOOL_STOP) {
-          cancels.push(u);
-        } else if (!allowed.has(toolName)) {
-          const absent = new NotRun(`tool '${toolName}' is not available to you`);
-          this._storeResults(tl, [{ use: u, content: absent, isError: true }]);
-        } else if (toolName === GRAFT_TOOL_SEARCH) {
-          const started = Date.now();
-          const query =
-            u.input && typeof u.input === "object" && !Array.isArray(u.input)
-              ? String((u.input as Record<string, unknown>).query ?? "").trim().slice(0, 60)
-              : "";
-          const summary = query ? `${GRAFT_TOOL_SEARCH} "${query}"` : GRAFT_TOOL_SEARCH;
-          const branchName = this.store.nameOf(tl);
-          this._onBranchEvent?.({
-            type: "tool_activity",
-            timeline: tl,
-            branchName,
-            kind,
-            tool: GRAFT_TOOL_SEARCH,
-            summary,
-            phase: "start",
-          });
-          const [content, err] = this.search(tl, u.input);
-          const durationMs = Date.now() - started;
-          this._onBranchEvent?.({
-            type: "tool_activity",
-            timeline: tl,
-            branchName,
-            kind,
-            tool: GRAFT_TOOL_SEARCH,
-            summary,
-            phase: "end",
-            isError: err,
-            durationMs,
-          });
-          this.trace(
-            `[${tl}] ${GRAFT_TOOL_SEARCH}(${JSON.stringify(u.input)}) -> ${err ? "error" : `${content.length} chars`}`,
-          );
-          await this._storeRan(tl, { use: u, content: new Ran(content), isError: err });
-        } else {
-          await this.machines.ask<void>(
-            tl,
-            "tool_request",
-            (reply) =>
-              new ToolCall({
-                use: u,
-                reply,
-                interrupted: CANCELLED_WHILE_RUNNING.text,
-                cancelled: CANCELLED_BY_THE_TOOL.text,
-                failed: FAILED_AFTER_INVOKED.text,
-              }),
-          );
-        }
-      }
-      if (cancels.length > 0) {
-        await this.mayContinue(tl);
-        await this._cancels(tl, cancels);
-      }
+      this.trace(`[${tl}] step budget exhausted`);
+      this.failures.set(
+        tl,
+        given !== undefined
+          ? `it used all ${limit} model steps you gave it (\`steps\`) before it finished; call \`${GRAFT_TOOL_FORK}\` again, with more steps or none, to go on`
+          : `it used all ${limit} model steps a turn may take before it finished; call \`${GRAFT_TOOL_FORK}\` again to go on`,
+      );
+      return makeRunOutcome("exhausted");
+    } finally {
+      this._steers.delete(tl);
     }
-
-    this.trace(`[${tl}] step budget exhausted`);
-    this.failures.set(
-      tl,
-      given !== undefined
-        ? `it used all ${limit} model steps you gave it (\`steps\`) before it finished; call \`${GRAFT_TOOL_FORK}\` again, with more steps or none, to go on`
-        : `it used all ${limit} model steps a turn may take before it finished; call \`${GRAFT_TOOL_FORK}\` again to go on`,
-    );
-    return makeRunOutcome("exhausted");
   }
 
   private async _storeRan(tl: string, result: ToolResultRecord): Promise<void> {
